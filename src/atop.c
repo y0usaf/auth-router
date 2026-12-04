@@ -90,8 +90,10 @@ enum { R_WIN, R_BAL, R_TEXT };
 typedef struct {
     int kind;
     char label[64];
+    char sub[64];
     char value[24];
     char right[40];
+    char note[112];
     char text[200];
     double frac;
     int64_t pct;
@@ -122,6 +124,7 @@ typedef struct {
 
 typedef struct {
     int lw;
+    int uw;
     int vw;
     int rw;
     int mw;
@@ -251,12 +254,7 @@ static jval_t *fetch(const char *sock_path, bool force_direct, char *err, size_t
     return resp;
 }
 
-static const struct {
-    const char *label;
-    const char *joins;
-} POOL_LABELS[] = {{"gemini-4-neon", NULL}, {"claude-opus-5-5", "anthropic"}};
-
-#define N_POOL_LABELS (sizeof(POOL_LABELS) / sizeof(POOL_LABELS[0]))
+static const char POOL_PREFER[] = "gemini-4-neon";
 
 static bool pool_key(const jval_t *w, int64_t *used, int64_t *reset) {
     return j_int_at(w, "used", used) && j_int_at(w, "resets_ms", reset) && *reset > 0;
@@ -274,26 +272,13 @@ static size_t pool_first(const jval_t *wins, size_t w) {
     return w;
 }
 
-static size_t pool_rep(const jval_t *wins, size_t head, size_t *members, size_t *rank_out) {
-    size_t rep = head, rank = N_POOL_LABELS;
-    *members = 0;
+static size_t pool_label(const jval_t *wins, size_t head, char *out, size_t n) {
+    size_t rep = head, members = 0;
     for (size_t w = head; w < wins->arr_len; w++) {
         if (w != head && !pool_same(wins->arr[head], wins->arr[w])) continue;
-        (*members)++;
-        for (size_t i = 0; i < rank; i++) {
-            if (strcmp(j_str_at(wins->arr[w], "label"), POOL_LABELS[i].label) == 0) {
-                rank = i;
-                rep = w;
-            }
-        }
+        members++;
+        if (strcmp(j_str_at(wins->arr[w], "label"), POOL_PREFER) == 0) rep = w;
     }
-    *rank_out = rank;
-    return rep;
-}
-
-static size_t pool_label(const jval_t *wins, size_t head, char *out, size_t n) {
-    size_t members = 0, rank = 0;
-    size_t rep = pool_rep(wins, head, &members, &rank);
     char l[64];
     clean_copy(l, sizeof(l), j_str_at(wins->arr[rep], "label"));
     if (members > 1) snprintf(out, n, "%.40s +%zu", l, members - 1);
@@ -301,27 +286,15 @@ static size_t pool_label(const jval_t *wins, size_t head, char *out, size_t n) {
     return rep;
 }
 
-static const char *pool_target(const jval_t *accs, const jval_t *a, const jval_t *wins, size_t head) {
-    size_t members = 0, rank = 0;
-    pool_rep(wins, head, &members, &rank);
-    const char *to = rank < N_POOL_LABELS ? POOL_LABELS[rank].joins : NULL;
-    if (!to || strcmp(to, j_str_at(a, "provider")) == 0) return NULL;
-    for (size_t k = 0; k < accs->arr_len; k++) {
-        if (strcmp(j_str_at(accs->arr[k], "provider"), to) == 0) return to;
-    }
-    return NULL;
+static bool same_provider(const jval_t *a, const jval_t *b) {
+    return strcmp(j_str_at(a, "provider"), j_str_at(b, "provider")) == 0;
 }
 
 static bool first_of_provider(const jval_t *accs, size_t i) {
     for (size_t k = 0; k < i; k++) {
-        if (strcmp(j_str_at(accs->arr[k], "provider"), j_str_at(accs->arr[i], "provider")) == 0) return false;
+        if (same_provider(accs->arr[k], accs->arr[i])) return false;
     }
     return true;
-}
-
-static const jval_t *ok_windows(const jval_t *a) {
-    const jval_t *wins = j_obj_get(a, "windows");
-    return strcmp(j_str_at(a, "status"), "ok") == 0 && wins && wins->type == J_ARR ? wins : NULL;
 }
 
 static void pool_line(line_t *l, const jval_t *wins, size_t w, int64_t now) {
@@ -339,19 +312,58 @@ static void pool_line(line_t *l, const jval_t *wins, size_t w, int64_t now) {
     if (j_int_at(wv, "resets_ms", &rs) && rs > 0) fmt_left(rs - now, l->resets, sizeof(l->resets));
 }
 
-static size_t joined_lines(const jval_t *accs, const char *to, line_t *lines, size_t n, size_t max, int64_t now) {
-    for (size_t j = 0; j < accs->arr_len && n < max; j++) {
-        const jval_t *a = accs->arr[j];
-        const jval_t *wins = ok_windows(a);
-        for (size_t w = 0; wins && w < wins->arr_len && n < max; w++) {
-            const char *t = pool_first(wins, w) == w ? pool_target(accs, a, wins, w) : NULL;
-            if (!t || strcmp(t, to) != 0) continue;
-            line_t *l = &lines[n++];
-            memset(l, 0, sizeof(*l));
-            pool_line(l, wins, w, now);
-            clean_copy(l->prov, sizeof(l->prov), j_str_at(a, "provider"));
-            clean_copy(l->acct, sizeof(l->acct), j_str_at(a, "name"));
-        }
+static size_t account_lines(const jval_t *a, line_t *lines, size_t n, size_t max, int64_t now) {
+    const char *status = j_str_at(a, "status");
+    char head[256];
+    head[0] = '\0';
+    const char *plan = j_str_at(a, "plan");
+    int64_t fetched = 0;
+    j_int_at(a, "fetched_ms", &fetched);
+    char age[32];
+    age[0] = '\0';
+    if (fetched > 0 && now - fetched >= 90000) fmt_age(now - fetched, age, sizeof(age));
+    char rnote[128];
+    clean_copy(rnote, sizeof(rnote), j_str_at(a, "note"));
+    char pl[48];
+    clean_copy(pl, sizeof(pl), plan);
+    snprintf(head, sizeof(head), "%s%s%s%s%s", pl, (pl[0] && rnote[0]) ? " · " : "", rnote,
+             ((pl[0] || rnote[0]) && age[0]) ? " · " : "", age);
+    size_t first = n;
+    line_t *l = &lines[n];
+    memset(l, 0, sizeof(*l));
+    if (strcmp(status, "ok") != 0) {
+        snprintf(l->win, sizeof(l->win), "%s", strcmp(status, "unsupported") == 0 ? "-" : "error");
+        char msg[200];
+        clean_copy(msg, sizeof(msg), j_str_at(a, "error"));
+        snprintf(l->note, sizeof(l->note), "%s%s%s", msg, age[0] ? " · " : "", age);
+        l->err = strcmp(status, "error") == 0;
+        return n + 1;
+    }
+    const jval_t *wins = j_obj_get(a, "windows");
+    const char *bal = j_str_at(a, "balance");
+    const char *tu = j_str_at(a, "total_used");
+    if (bal[0] || tu[0]) {
+        snprintf(l->win, sizeof(l->win), "credits");
+        char b[64], u[64];
+        clean_copy(b, sizeof(b), bal[0] ? bal : "?");
+        clean_copy(u, sizeof(u), tu[0] ? tu : "?");
+        snprintf(l->note, sizeof(l->note), "balance $%s · used $%s%s%s", b, u, head[0] ? " · " : "", head);
+        n++;
+    }
+    for (size_t w = 0; wins && wins->type == J_ARR && w < wins->arr_len && n < max; w++) {
+        if (pool_first(wins, w) != w) continue;
+        l = &lines[n];
+        memset(l, 0, sizeof(*l));
+        pool_line(l, wins, w, now);
+        if (n == first) snprintf(l->note, sizeof(l->note), "%s", head);
+        n++;
+    }
+    if (n == first) {
+        l = &lines[n];
+        memset(l, 0, sizeof(*l));
+        snprintf(l->win, sizeof(l->win), "-");
+        snprintf(l->note, sizeof(l->note), "no windows reported%s%s", head[0] ? " · " : "", head);
+        n++;
     }
     return n;
 }
@@ -359,65 +371,15 @@ static size_t joined_lines(const jval_t *accs, const char *to, line_t *lines, si
 static size_t build_lines(const jval_t *resp, line_t *lines, size_t max, int64_t now) {
     size_t n = 0;
     const jval_t *accs = j_obj_get(resp, "accounts");
-    for (size_t i = 0; accs && accs->type == J_ARR && i < accs->arr_len && n < max; i++) {
-        const jval_t *a = accs->arr[i];
-        if (first_of_provider(accs, i)) n = joined_lines(accs, j_str_at(a, "provider"), lines, n, max, now);
-        if (n >= max) break;
-        const char *status = j_str_at(a, "status");
-        char head[256];
-        head[0] = '\0';
-        const char *plan = j_str_at(a, "plan");
-        int64_t fetched = 0;
-        j_int_at(a, "fetched_ms", &fetched);
-        char age[32];
-        age[0] = '\0';
-        if (fetched > 0 && now - fetched >= 90000) fmt_age(now - fetched, age, sizeof(age));
-        char rnote[128];
-        clean_copy(rnote, sizeof(rnote), j_str_at(a, "note"));
-        char pl[48];
-        clean_copy(pl, sizeof(pl), plan);
-        snprintf(head, sizeof(head), "%s%s%s%s%s", pl, (pl[0] && rnote[0]) ? " · " : "", rnote,
-                 ((pl[0] || rnote[0]) && age[0]) ? " · " : "", age);
-        size_t first = n;
-        line_t *l = &lines[n];
-        memset(l, 0, sizeof(*l));
-        if (strcmp(status, "ok") != 0) {
-            snprintf(l->win, sizeof(l->win), "%s", strcmp(status, "unsupported") == 0 ? "-" : "error");
-            char msg[200];
-            clean_copy(msg, sizeof(msg), j_str_at(a, "error"));
-            snprintf(l->note, sizeof(l->note), "%s%s%s", msg, age[0] ? " · " : "", age);
-            l->err = strcmp(status, "error") == 0;
-            n++;
-        } else {
-            const jval_t *wins = j_obj_get(a, "windows");
-            const char *bal = j_str_at(a, "balance");
-            const char *tu = j_str_at(a, "total_used");
-            if (bal[0] || tu[0]) {
-                snprintf(l->win, sizeof(l->win), "credits");
-                char b[64], u[64];
-                clean_copy(b, sizeof(b), bal[0] ? bal : "?");
-                clean_copy(u, sizeof(u), tu[0] ? tu : "?");
-                snprintf(l->note, sizeof(l->note), "balance $%s · used $%s%s%s", b, u, head[0] ? " · " : "", head);
-                n++;
-            }
-            for (size_t w = 0; wins && wins->type == J_ARR && w < wins->arr_len && n < max; w++) {
-                if (pool_first(wins, w) != w || pool_target(accs, a, wins, w)) continue;
-                l = &lines[n];
-                memset(l, 0, sizeof(*l));
-                pool_line(l, wins, w, now);
-                if (n == first) snprintf(l->note, sizeof(l->note), "%s", head);
-                n++;
-            }
-            if (n == first) {
-                l = &lines[n];
-                memset(l, 0, sizeof(*l));
-                snprintf(l->win, sizeof(l->win), "-");
-                snprintf(l->note, sizeof(l->note), "no windows reported%s%s", head[0] ? " · " : "", head);
-                n++;
-            }
-        }
-        if (n > first) {
-            clean_copy(lines[first].prov, sizeof(lines[first].prov), j_str_at(a, "provider"));
+    for (size_t p = 0; accs && accs->type == J_ARR && p < accs->arr_len && n < max; p++) {
+        if (!first_of_provider(accs, p)) continue;
+        for (size_t i = p; i < accs->arr_len && n < max; i++) {
+            const jval_t *a = accs->arr[i];
+            if (!same_provider(accs->arr[p], a)) continue;
+            size_t first = n;
+            n = account_lines(a, lines, n, max, now);
+            if (n == first) continue;
+            if (i == p) clean_copy(lines[first].prov, sizeof(lines[first].prov), j_str_at(a, "provider"));
             clean_copy(lines[first].acct, sizeof(lines[first].acct), j_str_at(a, "name"));
         }
     }
@@ -787,34 +749,94 @@ static void box_title(box_t *b, const jval_t *a) {
     else snprintf(b->title, sizeof(b->title), "%s · %s", prov, name);
 }
 
-static void joined_boxes(const jval_t *accs, const char *to, int64_t now, bool expanded) {
-    for (size_t j = 0; j < accs->arr_len; j++) {
-        const jval_t *a = accs->arr[j];
-        const jval_t *wins = ok_windows(a);
-        char id[96];
-        clean_copy(id, sizeof(id), j_str_at(a, "id"));
-        for (size_t w = 0; wins && w < wins->arr_len; w++) {
-            const char *t = pool_first(wins, w) == w ? pool_target(accs, a, wins, w) : NULL;
-            if (!t || strcmp(t, to) != 0) continue;
-            if (g_nboxes >= MAX_BOXES) return;
-            box_t *b = &g_boxes[g_nboxes];
-            memset(b, 0, sizeof(*b));
-            box_title(b, a);
-            b->panel = panel_of(to);
-            b->hue = FG(HUES[fnv(to) % (sizeof(HUES) / sizeof(HUES[0]))]);
-            b->r0 = g_nrows;
-            for (size_t m = w; m < wins->arr_len; m++) {
-                if (pool_first(wins, m) != w) continue;
-                if (m != w) {
-                    b->collapsible = true;
-                    if (!expanded) continue;
-                }
-                if (!win_row(id, wins, m, !expanded, now)) break;
+static void account_rows(box_t *b, const jval_t *a, int64_t now, bool expanded, bool grouped, char *info, size_t info_n) {
+    char id[96];
+    clean_copy(id, sizeof(id), j_str_at(a, "id"));
+    const char *status = j_str_at(a, "status");
+    int64_t fetched = 0;
+    char age[32] = "";
+    if (j_int_at(a, "fetched_ms", &fetched) && fetched > 0 && now - fetched >= 90000) fmt_age(now - fetched, age, sizeof(age));
+    char tmp[200];
+    if (strcmp(status, "ok") != 0) {
+        bool err = strcmp(status, "error") == 0;
+        row_t *r = row_new(R_TEXT);
+        clean_copy(tmp, sizeof(tmp), j_str_at(a, "error"));
+        if (r) {
+            snprintf(r->text, sizeof(r->text), "%s", tmp[0] ? tmp : (err ? "quota request failed" : "quota not reported"));
+            r->err = err;
+            if (grouped) join(r->text, sizeof(r->text), age);
+        }
+        if (!grouped) b->err = err;
+        if (err) join(info, info_n, "error");
+        join(info, info_n, age);
+        return;
+    }
+    int r0 = g_nrows;
+    char cur[8], unit[16], note[128];
+    double used = 0, limit = 0;
+    clean_copy(note, sizeof(note), j_str_at(a, "note"));
+    bool money = parse_money_note(note, cur, sizeof(cur), unit, sizeof(unit), &used, &limit);
+    clean_copy(tmp, sizeof(tmp), j_str_at(a, "plan"));
+    join(info, info_n, tmp);
+    if (!money) join(info, info_n, note);
+    join(info, info_n, age);
+    const jval_t *wins = j_obj_get(a, "windows");
+    size_t nw = wins && wins->type == J_ARR ? wins->arr_len : 0;
+    for (size_t w = 0; w < nw; w++) {
+        if (pool_first(wins, w) != w) {
+            b->collapsible = true;
+            if (!expanded) continue;
+        }
+        if (!win_row(id, wins, w, !expanded, now)) break;
+    }
+    double bal = 0, tu = 0;
+    bool has_bal = parse_num(j_str_at(a, "balance"), &bal);
+    bool has_tu = parse_num(j_str_at(a, "total_used"), &tu);
+    if (has_bal || has_tu) {
+        row_t *r = row_new(R_BAL);
+        if (r) {
+            snprintf(r->label, sizeof(r->label), "balance");
+            if (has_bal) fmt_amount(bal, "", "", r->value, sizeof(r->value));
+            else snprintf(r->value, sizeof(r->value), "?");
+            if (has_tu) {
+                char t[24];
+                fmt_amount(tu, "", "", t, sizeof(t));
+                snprintf(r->right, sizeof(r->right), "%s used", t);
             }
-            b->rn = g_nrows - b->r0;
-            g_nboxes++;
+            r->frac = has_bal && has_tu && bal + tu > 0 ? bal / (bal + tu) : has_bal ? 1.0 : 0.0;
+            r->series = hist_find(id, "$balance");
         }
     }
+    if (money) {
+        row_t *r = row_new(R_BAL);
+        if (r) {
+            double left = limit > used ? limit - used : 0;
+            snprintf(r->label, sizeof(r->label), "left");
+            fmt_amount(left, cur, unit, r->value, sizeof(r->value));
+            char t[24];
+            fmt_amount(limit, cur, unit, t, sizeof(t));
+            snprintf(r->right, sizeof(r->right), "of %s", t);
+            r->frac = left / limit;
+            r->series = hist_find(id, "$left");
+        }
+    }
+    if (g_nrows == r0) {
+        row_t *r = row_new(R_TEXT);
+        if (r) snprintf(r->text, sizeof(r->text), "no windows reported");
+    }
+}
+
+static void collapse_subs(box_t *b) {
+    const char *common = NULL;
+    for (int k = b->r0; k < g_nrows; k++) {
+        const row_t *r = &g_rows[k];
+        if (r->kind == R_TEXT) continue;
+        if (!common) common = r->sub;
+        else if (strcmp(common, r->sub) != 0) return;
+    }
+    if (!common) return;
+    snprintf(b->info, sizeof(b->info), "%s", common);
+    for (int k = b->r0; k < g_nrows; k++) g_rows[k].sub[0] = '\0';
 }
 
 static void build_model(const jval_t *resp, int64_t now, bool expanded) {
@@ -822,92 +844,41 @@ static void build_model(const jval_t *resp, int64_t now, bool expanded) {
     g_nboxes = 0;
     g_npanels = 0;
     const jval_t *accs = j_obj_get(resp, "accounts");
-    for (size_t i = 0; accs && accs->type == J_ARR && i < accs->arr_len && g_nboxes < MAX_BOXES; i++) {
-        const jval_t *a = accs->arr[i];
-        if (first_of_provider(accs, i)) joined_boxes(accs, j_str_at(a, "provider"), now, expanded);
-        if (g_nboxes >= MAX_BOXES) break;
+    for (size_t p = 0; accs && accs->type == J_ARR && p < accs->arr_len && g_nboxes < MAX_BOXES; p++) {
+        if (!first_of_provider(accs, p)) continue;
+        const jval_t *head = accs->arr[p];
+        int naccts = 0;
+        for (size_t i = p; i < accs->arr_len; i++) naccts += same_provider(head, accs->arr[i]);
+        bool grouped = naccts > 1;
         box_t *b = &g_boxes[g_nboxes];
         memset(b, 0, sizeof(*b));
-        char prov[48], id[96];
-        clean_copy(prov, sizeof(prov), j_str_at(a, "provider"));
-        clean_copy(id, sizeof(id), j_str_at(a, "id"));
-        box_title(b, a);
+        char prov[48];
+        clean_copy(prov, sizeof(prov), j_str_at(head, "provider"));
+        if (grouped) snprintf(b->title, sizeof(b->title), "%s", prov);
+        else box_title(b, head);
         b->panel = panel_of(prov);
         b->hue = FG(HUES[fnv(prov) % (sizeof(HUES) / sizeof(HUES[0]))]);
         b->r0 = g_nrows;
-        const char *status = j_str_at(a, "status");
-        int64_t fetched = 0;
-        char age[32] = "";
-        if (j_int_at(a, "fetched_ms", &fetched) && fetched > 0 && now - fetched >= 90000) fmt_age(now - fetched, age, sizeof(age));
-        char tmp[200];
-        if (strcmp(status, "ok") != 0) {
-            row_t *r = row_new(R_TEXT);
-            b->err = strcmp(status, "error") == 0;
-            clean_copy(tmp, sizeof(tmp), j_str_at(a, "error"));
-            if (r) {
-                snprintf(r->text, sizeof(r->text), "%s", tmp[0] ? tmp : (b->err ? "quota request failed" : "quota not reported"));
-                r->err = b->err;
+        for (size_t i = p; i < accs->arr_len; i++) {
+            const jval_t *a = accs->arr[i];
+            if (!same_provider(head, a)) continue;
+            int r0 = g_nrows;
+            char info[112] = "";
+            account_rows(b, a, now, expanded, grouped, info, sizeof(info));
+            if (!grouped) {
+                snprintf(b->info, sizeof(b->info), "%s", info);
+                continue;
             }
-            if (b->err) join(b->info, sizeof(b->info), "error");
-            join(b->info, sizeof(b->info), age);
-            b->rn = g_nrows - b->r0;
-            g_nboxes++;
-            continue;
-        }
-        char cur[8], unit[16], note[128];
-        double used = 0, limit = 0;
-        clean_copy(note, sizeof(note), j_str_at(a, "note"));
-        bool money = parse_money_note(note, cur, sizeof(cur), unit, sizeof(unit), &used, &limit);
-        clean_copy(tmp, sizeof(tmp), j_str_at(a, "plan"));
-        join(b->info, sizeof(b->info), tmp);
-        if (!money) join(b->info, sizeof(b->info), note);
-        join(b->info, sizeof(b->info), age);
-        const jval_t *wins = j_obj_get(a, "windows");
-        size_t nw = wins && wins->type == J_ARR ? wins->arr_len : 0;
-        for (size_t w = 0; w < nw; w++) {
-            size_t head = pool_first(wins, w);
-            if (pool_target(accs, a, wins, head)) continue;
-            if (head != w) {
-                b->collapsible = true;
-                if (!expanded) continue;
+            char name[64];
+            clean_copy(name, sizeof(name), j_str_at(a, "name"));
+            for (int k = r0; k < g_nrows; k++) {
+                row_t *r = &g_rows[k];
+                if (r->kind != R_TEXT) snprintf(r->sub, sizeof(r->sub), "%s", r->label);
+                snprintf(r->label, sizeof(r->label), "%s", k == r0 ? name : "");
             }
-            if (!win_row(id, wins, w, !expanded, now)) break;
+            if (g_nrows > r0) snprintf(g_rows[r0].note, sizeof(g_rows[r0].note), "%s", info);
         }
-        double bal = 0, tu = 0;
-        bool has_bal = parse_num(j_str_at(a, "balance"), &bal);
-        bool has_tu = parse_num(j_str_at(a, "total_used"), &tu);
-        if (has_bal || has_tu) {
-            row_t *r = row_new(R_BAL);
-            if (r) {
-                snprintf(r->label, sizeof(r->label), "balance");
-                if (has_bal) fmt_amount(bal, "", "", r->value, sizeof(r->value));
-                else snprintf(r->value, sizeof(r->value), "?");
-                if (has_tu) {
-                    char t[24];
-                    fmt_amount(tu, "", "", t, sizeof(t));
-                    snprintf(r->right, sizeof(r->right), "%s used", t);
-                }
-                r->frac = has_bal && has_tu && bal + tu > 0 ? bal / (bal + tu) : has_bal ? 1.0 : 0.0;
-                r->series = hist_find(id, "$balance");
-            }
-        }
-        if (money) {
-            row_t *r = row_new(R_BAL);
-            if (r) {
-                double left = limit > used ? limit - used : 0;
-                snprintf(r->label, sizeof(r->label), "left");
-                fmt_amount(left, cur, unit, r->value, sizeof(r->value));
-                char t[24];
-                fmt_amount(limit, cur, unit, t, sizeof(t));
-                snprintf(r->right, sizeof(r->right), "of %s", t);
-                r->frac = left / limit;
-                r->series = hist_find(id, "$left");
-            }
-        }
-        if (g_nrows == b->r0) {
-            row_t *r = row_new(R_TEXT);
-            if (r) snprintf(r->text, sizeof(r->text), "no windows reported");
-        }
+        if (grouped) collapse_subs(b);
         b->rn = g_nrows - b->r0;
         g_nboxes++;
     }
@@ -1103,17 +1074,18 @@ static int box_lines(const box_t *b, int g) {
     return n;
 }
 
-static void scan_box_widths(const box_t *b, int *lw, int *vw, int *rw) {
+static void scan_box_widths(const box_t *b, int *lw, int *uw, int *vw, int *rw) {
     for (int i = 0; i < b->rn; i++) {
         const row_t *r = &g_rows[b->r0 + i];
-        if (r->kind == R_TEXT) continue;
         if (ulen(r->label) > *lw) *lw = ulen(r->label);
+        if (r->kind == R_TEXT) continue;
+        if (ulen(r->sub) > *uw) *uw = ulen(r->sub);
         if (ulen(r->value) > *vw) *vw = ulen(r->value);
         if (ulen(r->right) > *rw) *rw = ulen(r->right);
     }
 }
 
-static col_metrics_t compute_metrics(int w, int g, int lw, int vw, int rw) {
+static col_metrics_t compute_metrics(int w, int g, int lw, int uw, int vw, int rw) {
     int iw = w - 4;
     if (vw < 4) vw = 4;
     if (vw > iw / 4 && vw > 4) vw = iw / 4 > 4 ? iw / 4 : 4;
@@ -1123,15 +1095,22 @@ static col_metrics_t compute_metrics(int w, int g, int lw, int vw, int rw) {
     int lcap = iw / 3 > 6 ? iw / 3 : 6;
     if (lcap > 28) lcap = 28;
     if (lw > lcap) lw = lcap;
-    int rest = iw - lw - 1 - vw - (rw ? rw + 1 : 0) - 1;
+    if (uw > lcap / 2 + 6) uw = lcap / 2 + 6;
+    int rest = iw - lw - 1 - (uw ? uw + 1 : 0) - vw - (rw ? rw + 1 : 0) - 1;
     if (rest < 6 && rw) {
+        rest += rw + 1;
         rw = 0;
-        rest = iw - lw - 1 - vw - 1;
+    }
+    if (rest < 6 && uw > 3) {
+        int cut = clampi(6 - rest, 0, uw - 3);
+        uw -= cut;
+        rest += cut;
     }
     if (rest < 6) {
+        int was = lw;
         lw -= 6 - rest;
         if (lw < 3) lw = 3;
-        rest = iw - lw - 1 - vw - 1;
+        rest += was - lw;
     }
     if (rest < 1) rest = 1;
     int sw = 0, mw = rest;
@@ -1145,7 +1124,7 @@ static col_metrics_t compute_metrics(int w, int g, int lw, int vw, int rw) {
             mw = rest - sw - 1;
         }
     }
-    col_metrics_t m = {lw, vw, rw, mw, sw};
+    col_metrics_t m = {lw, uw, vw, rw, mw, sw};
     return m;
 }
 
@@ -1176,11 +1155,11 @@ static void draw_box(const box_t *b, bool expanded, int g, const col_metrics_t *
     if (shared) {
         m = *shared;
     } else {
-        int lw = 0, vw = 4, rw = 0;
-        scan_box_widths(b, &lw, &vw, &rw);
-        m = compute_metrics(w, g, lw, vw, rw);
+        int lw = 0, uw = 0, vw = 4, rw = 0;
+        scan_box_widths(b, &lw, &uw, &vw, &rw);
+        m = compute_metrics(w, g, lw, uw, vw, rw);
     }
-    int lw = m.lw, vw = m.vw, rw = m.rw, mw = m.mw, sw = m.sw;
+    int lw = m.lw, uw = m.uw, vw = m.vw, rw = m.rw, mw = m.mw, sw = m.sw;
     bool tall = g > 1;
     int inner_h = h - (b->joined_bottom ? 1 : 2);
     int bottom = y0 + 1 + inner_h;
@@ -1192,13 +1171,20 @@ static void draw_box(const box_t *b, bool expanded, int g, const col_metrics_t *
         int rl = row_lines(r, g);
         if (y + rl > bottom) break;
         if (r->kind == R_TEXT) {
-            put_str(ix, y, r->text, iw, r->err ? C_ERR : C_DIM, 0);
+            int tx = r->label[0] ? lw + 1 : 0;
+            if (tx) put_str(ix, y, r->label, lw, C_TEXT, 0);
+            put_str(ix + tx, y, r->text, iw - tx, r->err ? C_ERR : C_DIM, 0);
             y++;
             continue;
         }
         bool pct = r->kind != R_BAL;
         put_str(ix, y, r->label, lw, C_TEXT, 0);
+        if (tall && r->note[0]) put_str(ix, y + 1, r->note, lw, C_DIM, 0);
         int x = ix + lw + 1;
+        if (uw) {
+            put_str(x, y, r->sub, uw, C_TEXT, 0);
+            x += uw + 1;
+        }
         draw_meter(x, y, mw, r->frac, pct, b->hue);
         uint32_t vfg = pct && r->has_pct ? grad(r->frac) : pct ? C_DIM : C_TEXT;
         put_rpad(x + mw + 1, y, r->value, vw, vfg, r->has_pct && r->pct >= 90 ? A_BOLD : 0);
@@ -1522,7 +1508,7 @@ static void draw_screen(ui_t *u) {
         bool has_cm[MAX_BOXES];
         for (int c = 0; c < k; c++) {
             has_cm[c] = false;
-            int cw = 0, lw = 0, vw = 4, rw = 0;
+            int cw = 0, lw = 0, uw = 0, vw = 4, rw = 0;
             for (int i = 0; i < g_nboxes; i++) {
                 if (k == 1) {
                     if (u->hidden & (1u << g_boxes[i].panel)) continue;
@@ -1531,10 +1517,10 @@ static void draw_screen(ui_t *u) {
                     if (!g_boxes[i].shown || g_boxes[i].col != c) continue;
                     cw = g_boxes[i].w;
                 }
-                scan_box_widths(&g_boxes[i], &lw, &vw, &rw);
+                scan_box_widths(&g_boxes[i], &lw, &uw, &vw, &rw);
             }
             if (cw >= 64) {
-                cm[c] = compute_metrics(cw, g, lw, vw, rw);
+                cm[c] = compute_metrics(cw, g, lw, uw, vw, rw);
                 has_cm[c] = true;
             }
         }

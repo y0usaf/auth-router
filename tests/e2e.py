@@ -1695,6 +1695,8 @@ def start_quota_server(crt, key):
                     {"modelId": "gemini-4-carbon-low", "remainingFraction": 0.75, "resetTime": "2099-01-01T00:00:00Z"},
                     {"modelId": "gemini-4-carbon-high", "remainingFraction": 0.5, "resetTime": "2099-01-02T00:00:00Z"},
                     {"modelId": "gemini-4-neon", "resetTime": "2099-01-03T00:00:00Z"},
+                    {"modelId": "claude-opus-5-5", "remainingFraction": 1, "resetTime": "2099-01-01T00:00:00Z"},
+                    {"modelId": "gpt-oss-120b", "remainingFraction": 0.9, "resetTime": "2099-01-01T00:00:00Z"},
                     {"modelId": "internal-feature", "remainingFraction": 1},
                 ]})
             self.reply(404, {})
@@ -1891,12 +1893,12 @@ ATOP_ALT_OFF = "\x1b[?1049l"
 def atop_fake_quota():
     n = ATOP_NOW
     h, d = 3600000, 86400000
-    gem = [("claude-opus-5-5", 0, n + 5 * h), ("claude-sonnet-5-5", 0, n + 5 * h)]
+    gem = []
     for m in ("2.5-flash", "2.5-flash-lite", "2.5-flash-thinking", "2.5-pro", "3-flash", "3.1-flash-image",
               "3.1-flash-lite", "3.5-flash-lite", "3.8-flash", "4-argon", "4-carbon", "4-hydrogen",
               "4-hydrogen-sonar", "4-neon"):
         gem.append(("gemini-" + m, 100, n + 5 * d + 2 * h))
-    gem.append(("gpt-oss-120b", 12, n + 5 * h))
+    gem2 = [(l, 40, n + 3 * h) for l, _, _ in gem]
 
     def acct(i, prov, name, kind, wins, **extra):
         row = {"id": i, "name": name, "provider": prov, "kind": kind,
@@ -1920,6 +1922,7 @@ def atop_fake_quota():
              note="21801/30000 credits", plan="business"),
         dict(acct("vercel-ai-gateway", "vercel-ai-gateway", "vercel-ai-gateway", "api_key", []),
              balance="244.78", total_used="41295.29"),
+        acct("antigravity-acp:work", "antigravity-acp", "work", "acp", gem2),
     ]}
 
 
@@ -1934,8 +1937,8 @@ def atop_seed_history(path):
         ("anthropic:CU-enterprise", "$left"): [126000 - i * 1100 for i in range(48)],
         ("openai-codex", "spend"): [50 + i // 3 for i in range(66)],
         ("vercel-ai-gateway", "$balance"): [30000 - i * 120 for i in range(46)],
-        ("antigravity-acp:gemini", "claude-opus-5-5"): [0] * 20 + [30, 60, 90, 100, 100, 0, 0],
-        ("antigravity-acp:gemini", "gpt-oss-120b"): [i % 20 for i in range(30)],
+        ("antigravity-acp:gemini", "gemini-4-neon"): [60 + i * 2 for i in range(20)] + [100] * 7,
+        ("antigravity-acp:work", "gemini-4-neon"): [i % 20 for i in range(30)],
     }
     with open(path, "w") as f:
         f.write("atop-history 1\n")
@@ -2114,6 +2117,8 @@ def test_atop_tty(bin_path, tmp_dir):
     try:
         piped = run_cmd(atop, args, env=env).stdout
         atop_golden("atop-piped.txt", piped)
+        heads = [l.split()[0] for l in piped.splitlines()[1:] if l and not l.startswith(" ")]
+        assert heads == ["antigravity-acp", "anthropic", "openai-codex", "vercel-ai-gateway"], piped
         assert "\x1b" not in piped
         with open(hist) as f:
             seeded = f.read()
@@ -2124,6 +2129,7 @@ def test_atop_tty(bin_path, tmp_dir):
         assert t.pump(has_data), "atop never drew data at 80x24:\n" + t.scr.text()
         assert t.scr.raw.startswith(ATOP_ALT_ON), repr(t.scr.raw[:40])
         atop_golden("atop-80x24.txt", t.scr.text())
+        assert t.scr.text().count("antigravity-acp") == 1 and "work" in t.scr.text(), t.scr.text()
         before = len(t.scr.raw)
         t.pump(lambda s: True, timeout=1.5, quiet=1.2)
         assert len(t.scr.raw) == before, f"idle frame repainted: {t.scr.raw[before:]!r}"
@@ -2134,7 +2140,7 @@ def test_atop_tty(bin_path, tmp_dir):
         t.key("v", lambda s: "cols" not in s.text().splitlines()[0] and "╮╭" not in s.text(), "toggle vertical")
         t.key("e", lambda s: "gemini-2.5-pro" in s.text() and "gemini-4-neon +13" not in s.text(), "expand pools")
         t.key("e", lambda s: "gemini-2.5-pro" not in s.text() and "gemini-4-neon +13" in s.text(), "collapse pools")
-        t.key("1", lambda s: "gemini-4-neon" not in s.text() and "claude-opus-5-5" in s.text() and "hidden" in s.text(), "hide panel 1")
+        t.key("1", lambda s: "gemini-4-neon" not in s.text() and "CU-enterprise" in s.text() and "hidden" in s.text(), "hide panel 1")
         t.key("1", lambda s: "gemini-4-neon" in s.text() and "hidden" not in s.text(), "show panel 1")
         t.key("h", lambda s: "refresh interval" in s.text(), "help")
         t.key("h", lambda s: "refresh interval" not in s.text(), "close help")

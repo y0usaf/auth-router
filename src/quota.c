@@ -690,7 +690,7 @@ static void parse_models(const char *body, jval_t *row, qerr_t *e) {
         const jval_t *rfv = j_obj_get(b, "remainingFraction");
         double rf = 0;
         if (rfv && !num_value(rfv, &rf)) continue;
-        if (!model[0] || at <= 0 || rf < 0 || rf > 1) continue;
+        if (!model[0] || strncmp(model, "gemini-", 7) != 0 || at <= 0 || rf < 0 || rf > 1) continue;
         char f[128];
         model_family(model, f, sizeof(f));
         double u = (1.0 - rf) * 100.0;
