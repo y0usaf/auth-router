@@ -1794,10 +1794,7 @@ def test_quota_and_atop(bin_path, tmp_dir):
         v = rows["vercel-ai-gateway"]
         assert v["status"] == "ok" and v["balance"] == "12.50" and v["total_used"] == "3.00", v
         gm = rows["antigravity-acp:gem"]
-        gw = {w["label"]: w for w in gm["windows"]}
-        assert gm["status"] == "ok" and set(gw) == {"gemini-4-carbon", "gemini-4-neon"}, gm
-        assert gw["gemini-4-carbon"]["used"] == 50 and gw["gemini-4-carbon"]["resets_ms"] == 4070908800000, gw
-        assert gw["gemini-4-neon"]["used"] == 100, gw
+        assert gm["status"] == "unsupported" and st["hits"].get("agy", 0) == 0, (gm, st["hits"])
         ds = rows["deepseek"]
         assert ds["status"] == "unsupported", ds
 
@@ -1848,7 +1845,7 @@ def test_quota_and_atop(bin_path, tmp_dir):
         beta = next(l for l in lines if " beta " in l)
         assert "error" in beta and "HTTP 429" in beta, beta
         assert any("balance $12.50" in l for l in lines), table
-        assert any("gemini-4-neon" in l and "100%" in l and "##########" in l for l in lines), table
+        assert any("antigravity-acp" in l and "Antigravity direct quota probe disabled" in l for l in lines), table
         for secret in ("tok-a", "cx-tok", "vck-secret-123", "agy-access-tok"):
             assert secret not in table
         aj = json.loads(run_cmd(atop, ["--socket", sock, "--json"], env=denv).stdout)

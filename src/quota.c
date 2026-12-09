@@ -31,7 +31,6 @@
 #define Q_LIMITED_MIN_MS 600000
 #define Q_BACKOFF_CAP_MS 3600000
 #define Q_UNSUPPORTED_MS 3600000
-#define Q_FAMILIES 64
 
 typedef struct {
     char id[256];
@@ -591,169 +590,6 @@ static void probe_vercel(const cred_t *c, jval_t *row, qerr_t *e) {
     j_free(j);
 }
 
-static void agy_root(char *out, size_t n) {
-    const char *over = getenv("AUTH_ROUTER_AGY_ROOT");
-    if (over && *over) {
-        snprintf(out, n, "%s", over);
-        return;
-    }
-    const char *xdg = getenv("XDG_DATA_HOME");
-    if (xdg && *xdg) {
-        snprintf(out, n, "%s/omp/antigravity-cli", xdg);
-        return;
-    }
-    const char *home = getenv("HOME");
-    snprintf(out, n, "%s/.local/share/omp/antigravity-cli", home ? home : "");
-}
-
-static bool agy_token(const char *email, char **access, int64_t *expires, char *err, size_t err_n) {
-    char root[1024];
-    agy_root(root, sizeof(root));
-    DIR *d1 = opendir(root);
-    if (!d1) {
-        snprintf(err, err_n, "no Antigravity logins under %.200s", root);
-        return false;
-    }
-    int64_t best_mtime = -1;
-    struct dirent *a;
-    while ((a = readdir(d1)) != NULL) {
-        if (a->d_name[0] == '.') continue;
-        char p1[2048];
-        snprintf(p1, sizeof(p1), "%s/%s", root, a->d_name);
-        DIR *d2 = opendir(p1);
-        if (!d2) continue;
-        struct dirent *b;
-        while ((b = readdir(d2)) != NULL) {
-            if (b->d_name[0] == '.') continue;
-            char p2[4096];
-            snprintf(p2, sizeof(p2), "%s/%s/antigravity-cli/antigravity-oauth-token", p1, b->d_name);
-            struct stat st;
-            if (stat(p2, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 65536) continue;
-            int64_t mt = (int64_t)st.st_mtime;
-            if (mt <= best_mtime) continue;
-            char *text = NULL;
-            if (!file_read(p2, &text, NULL, NULL)) continue;
-            jval_t *j = j_parse(text ? text : "");
-            free(text);
-            const jval_t *t = j_obj_get(j, "token");
-            const char *acc = j_str_at(t, "access_token");
-            if (strcasecmp(j_str_at(j, "id_token_email"), email) == 0 && acc[0]) {
-                free(*access);
-                *access = strdup(acc);
-                if (!*access) abort();
-                *expires = iso_ms(j_str_at(t, "expiry"));
-                best_mtime = mt;
-            }
-            j_free(j);
-        }
-        closedir(d2);
-    }
-    closedir(d1);
-    if (best_mtime < 0) {
-        snprintf(err, err_n, "no Antigravity login for %.200s", email);
-        return false;
-    }
-    return true;
-}
-
-static void model_family(const char *id, char *out, size_t n) {
-    static const char *const efforts[] = {"low", "medium", "high", "xhigh", "tiered"};
-    snprintf(out, n, "%s", id);
-    for (;;) {
-        char *dash = strrchr(out, '-');
-        if (!dash || dash == out) return;
-        bool hit = false;
-        for (size_t i = 0; i < sizeof(efforts) / sizeof(efforts[0]); i++) {
-            if (strcmp(dash + 1, efforts[i]) == 0) hit = true;
-        }
-        if (!hit) return;
-        *dash = '\0';
-    }
-}
-
-static void parse_models(const char *body, jval_t *row, qerr_t *e) {
-    jval_t *j = j_parse(body);
-    if (!j || j->type != J_OBJ) {
-        snprintf(e->err, sizeof(e->err), "the quota response was not JSON");
-        j_free(j);
-        return;
-    }
-    char fam[Q_FAMILIES][128];
-    double used[Q_FAMILIES];
-    int64_t reset[Q_FAMILIES];
-    size_t nf = 0;
-    const jval_t *buckets = j_obj_get(j, "buckets");
-    for (size_t i = 0; buckets && buckets->type == J_ARR && i < buckets->arr_len; i++) {
-        const jval_t *b = buckets->arr[i];
-        const char *model = j_str_at(b, "modelId");
-        int64_t at = iso_ms(j_str_at(b, "resetTime"));
-        const jval_t *rfv = j_obj_get(b, "remainingFraction");
-        double rf = 0;
-        if (rfv && !num_value(rfv, &rf)) continue;
-        if (!model[0] || strncmp(model, "gemini-", 7) != 0 || at <= 0 || rf < 0 || rf > 1) continue;
-        char f[128];
-        model_family(model, f, sizeof(f));
-        double u = (1.0 - rf) * 100.0;
-        size_t k = 0;
-        while (k < nf && strcmp(fam[k], f) != 0) k++;
-        if (k == nf) {
-            if (nf == Q_FAMILIES) continue;
-            snprintf(fam[k], sizeof(fam[k]), "%s", f);
-            used[k] = u;
-            reset[k] = at;
-            nf++;
-        } else {
-            if (u > used[k]) used[k] = u;
-            if (at < reset[k]) reset[k] = at;
-        }
-    }
-    jval_t *wins = j_arr();
-    for (size_t k = 0; k < nf; k++) window_put(wins, fam[k], true, used[k], reset[k]);
-    j_obj_set(row, "windows", wins);
-    j_free(j);
-}
-
-static void probe_antigravity(const cred_t *c, jval_t *row, qerr_t *e) {
-    char email[256];
-    if (!acp_email(c->name, email, sizeof(email))) {
-        snprintf(e->err, sizeof(e->err), "the account names no Google login");
-        return;
-    }
-    char err[512];
-    err[0] = '\0';
-    char *access = NULL;
-    int64_t expires = 0;
-    if (!agy_token(email, &access, &expires, err, sizeof(err))) {
-        snprintf(e->err, sizeof(e->err), "%.300s", err);
-        return;
-    }
-    if (expires > 0 && expires - 60000 <= now_ms()) {
-        free(access);
-        snprintf(e->err, sizeof(e->err), "the agy token expired; agy refreshes it on its next use");
-        return;
-    }
-    char *auth = bearer(access);
-    free(access);
-    sb_t url;
-    sb_init(&url);
-    sb_puts(&url, env_or("GOOGLE_ANTIGRAVITY_URL", "https://daily-cloudcode-pa.googleapis.com"));
-    sb_puts(&url, "/v1internal:retrieveUserQuota");
-    sb_t ua;
-    sb_init(&ua);
-    sb_puts(&ua, "User-Agent: antigravity/hub/");
-    sb_puts(&ua, env_or("GOOGLE_ANTIGRAVITY_VERSION", "2.24.0"));
-    sb_puts(&ua, " (aidev_client; os_type=darwin; arch=arm64; cl=1000335682)");
-    const char *hdrs[4] = {auth, "Content-Type: application/json", "Accept: text/event-stream", ua.data};
-    http_resp_t r;
-    bool got = q_http("POST", url.data, "{}", hdrs, 4, &r, e);
-    free(auth);
-    sb_free(&url);
-    sb_free(&ua);
-    if (!got) return;
-    parse_models(r.body ? r.body : "", row, e);
-    http_resp_free(&r);
-}
-
 static void row_ident(jval_t *row, const cred_t *c) {
     j_obj_set(row, "id", j_str(c->id));
     j_obj_set(row, "name", j_str(c->name));
@@ -802,7 +638,8 @@ static jval_t *probe_one(const cred_t *c, int64_t prev_fails) {
     } else if (strcmp(c->kind, "api_key") == 0 && strcmp(c->provider, "vercel-ai-gateway") == 0) {
         probe_vercel(c, row, &e);
     } else if (strcmp(c->kind, "acp") == 0) {
-        probe_antigravity(c, row, &e);
+        supported = false;
+        snprintf(e.err, sizeof(e.err), "Antigravity direct quota probe disabled");
     } else {
         supported = false;
         snprintf(e.err, sizeof(e.err), "no quota endpoint for %s %s", c->provider, c->kind);
