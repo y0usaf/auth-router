@@ -720,13 +720,15 @@ static jval_t *exec_non_route_op(const jval_t *req, int64_t started_ms, bool bg_
         int64_t status = 429;
         j_int_at(req, "status", &status);
         int64_t cooldown_ms = AUTH_COOLDOWN_MS;
+        bool has_custom_cooldown = false;
         const char *dur = j_str_at(req, "duration");
         if (dur[0]) {
             if (!parse_duration_ms(dur, &cooldown_ms)) {
                 return make_err("invalid cooldown duration");
             }
-        } else {
-            j_int_at(req, "cooldown_ms", &cooldown_ms);
+            has_custom_cooldown = true;
+        } else if (j_int_at(req, "cooldown_ms", &cooldown_ms)) {
+            has_custom_cooldown = true;
         }
 
         kv_t hdrs[128];
@@ -778,17 +780,23 @@ static jval_t *exec_non_route_op(const jval_t *req, int64_t started_ms, bool bg_
         if (!ok) return make_err(err);
 
         bool missing = false;
+        bool disallowed = false;
         if (body[0]) {
             if (!auth_model_missing(resolved_id, model, (int)status, body, &missing, err, sizeof(err))) {
                 return make_err(err);
             }
+            int64_t auth_cd = has_custom_cooldown ? cooldown_ms : AUTH_OAUTH_DISALLOWED_COOLDOWN_MS;
+            if (!auth_oauth_disallowed(resolved_id, (int)status, body, auth_cd, &disallowed, err, sizeof(err))) {
+                return make_err(err);
+            }
+            if (disallowed) cooldown_ms = auth_cd;
         }
 
         jval_t *r = make_ok();
         j_obj_set(r, "id", j_str(resolved_id));
         j_obj_set(r, "model", j_str(model));
         j_obj_set(r, "limited", j_bool(limited));
-        j_obj_set(r, "retry", j_bool(limited || missing));
+        j_obj_set(r, "retry", j_bool(limited || missing || disallowed));
         j_obj_set(r, "cooldown_ms", j_int(cooldown_ms));
         return r;
     }

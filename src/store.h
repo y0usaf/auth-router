@@ -8,6 +8,7 @@
 
 #define ACP_PROVIDER "antigravity-acp"
 #define AUTH_MAX_COOLDOWN_MS (24LL * 3600LL * 1000LL)
+#define AUTH_OAUTH_DISALLOWED_COOLDOWN_MS (3600LL * 1000LL)
 
 typedef struct {
     char *name;
@@ -110,6 +111,7 @@ bool auth_models(unavail_list_t *out, char *err, size_t err_n);
 bool auth_unavailable(const char *id, const char *model, const unavail_list_t *rows);
 bool auth_model_update(const char *id, const char *model, bool missing, char *err, size_t err_n);
 bool auth_model_missing(const char *id, const char *model, int status, const char *body, bool *missing_out, char *err, size_t err_n);
+bool auth_oauth_disallowed(const char *id, int status, const char *body, int64_t cooldown_ms, bool *disallowed_out, char *err, size_t err_n);
 bool auth_forget(const char *id, char *err, size_t err_n);
 
 int64_t auth_reading(const char *id, const char *model);

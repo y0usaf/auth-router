@@ -2208,6 +2208,66 @@ def test_atop_tty(bin_path, tmp_dir):
         srv.close()
 
 
+def test_oauth_disallowed_403(bin_path, tmp_dir):
+    crest_path = os.path.join(os.path.dirname(bin_path), "crest-auth")
+    sdir = os.path.join(tmp_dir, "oauth_disallowed_403")
+    os.makedirs(sdir, mode=0o700, exist_ok=True)
+    future = int(time.time() * 1000) + 3_600_000
+    with open(os.path.join(sdir, "logins"), "w") as f:
+        f.write(f"acct1\tacc-1\tref-1\t{future}\t0\t\n")
+        f.write(f"acct2\tacc-2\tref-2\t{future}\t0\t\n")
+    env = {"AUTH_ROUTER_STATE_DIR": sdir}
+    run_cmd(bin_path, ["--direct", "order", "acct1", "acct2"], env=env)
+
+    unrelated_403 = json.dumps({
+        "type": "error",
+        "error": {
+            "type": "permission_error",
+            "message": "You do not have access to this resource.",
+            "details": {"error_code": "permission_denied"},
+        },
+    })
+    org_disallowed_403 = json.dumps({
+        "type": "error",
+        "error": {
+            "type": "permission_error",
+            "message": "OAuth authentication is currently not allowed for this organization.",
+            "details": {"error_code": "oauth_not_allowed_for_organization"},
+        },
+        "request_id": "req_test",
+    })
+
+    for args in (
+        ["--direct", "json", "cool", "acct1", "claude-opus-5-5", "403"],
+        ["--direct", "json", "cool", "acct1", "claude-opus-5-5", "403", "--body", unrelated_403],
+        ["--direct", "json", "cool", "acct1", "claude-opus-5-5", "403", "--body", "not-json"],
+        ["--direct", "json", "cool", "acct1", "claude-opus-5-5", "401", "--body", org_disallowed_403],
+    ):
+        res = json.loads(run_cmd(crest_path, args, env=env).stdout)
+        assert res["ok"] is True and res["limited"] is False and res["retry"] is False, (args, res)
+        tok = json.loads(run_cmd(crest_path, ["--direct", "json", "token", "anthropic", "claude-opus-5-5"], env=env).stdout)
+        assert tok["login"] == "acct1", (args, tok)
+
+    res = json.loads(
+        run_cmd(
+            crest_path,
+            ["--direct", "json", "cool", "acct1", "claude-opus-5-5", "403", "x-should-retry=false", "--body", org_disallowed_403],
+            env=env,
+        ).stdout
+    )
+    assert res["ok"] is True and res["limited"] is False and res["retry"] is True, res
+    assert res["cooldown_ms"] == 3_600_000, res
+
+    for model_args in (["claude-opus-5-5"], ["claude-sonnet-5-5"], []):
+        tok = json.loads(run_cmd(crest_path, ["--direct", "json", "token", "anthropic"] + model_args, env=env).stdout)
+        assert tok["login"] == "acct2", (model_args, tok)
+
+    st = json.loads(run_cmd(bin_path, ["--direct", "status", "--json"], env=env).stdout)
+    holds = [h for h in st.get("holds", []) if h["id"] == "anthropic:acct1"]
+    assert len(holds) == 1 and holds[0]["model"] == "", holds
+    print("PASS oauth_not_allowed_for_organization 403 credential-wide skip vs unrelated 403 passthrough")
+
+
 def main():
     bin_path = sys.argv[1]
     closure_size_file = sys.argv[2] if len(sys.argv) > 2 else None
@@ -2231,6 +2291,7 @@ def main():
         test_order_lock_atomic_rmw(bin_path, tmp)
         test_concurrent_direct_oauth_refresh_serialization(bin_path, tmp)
         test_crest_auth_dropin_compat(bin_path, tmp)
+        test_oauth_disallowed_403(bin_path, tmp)
         test_forked_tls13_children(bin_path, tmp)
         test_sha1_root_ca_chain(bin_path, tmp)
         test_quota_and_atop(bin_path, tmp)

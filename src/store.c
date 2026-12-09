@@ -623,24 +623,7 @@ static bool write_holds(const hold_list_t *holds, char *err, size_t err_n) {
     return ok;
 }
 
-bool auth_limit(const char *id, const char *model, int status, const kv_t *headers, size_t hcnt, int64_t cooldown_ms, bool *limited_out, char *err, size_t err_n) {
-    *limited_out = false;
-    if (!id || !id[0] || strchr(id, '\t') || strchr(id, '\r') || strchr(id, '\n')) {
-        snprintf(err, err_n, "invalid credential id");
-        return false;
-    }
-    if (model && (strchr(model, '\t') || strchr(model, '\r') || strchr(model, '\n'))) {
-        snprintf(err, err_n, "a model id has no tab or newline");
-        return false;
-    }
-    if (cooldown_ms < 0 || cooldown_ms > AUTH_MAX_COOLDOWN_MS) {
-        snprintf(err, err_n, "cooldown_ms out of range");
-        return false;
-    }
-    if (status != 429 && status != 402) return true;
-    int64_t now = now_ms();
-    int64_t until = now + cooldown_ms;
-    bool has_reset = auth_reset(headers, hcnt, now, &until);
+static bool record_hold(const char *id, const char *model, int64_t now, int64_t until, bool has_reset, char *err, size_t err_n) {
     char lock_path[1024];
     state_path("/logins.lock", lock_path, sizeof(lock_path));
     int fd = -1;
@@ -675,7 +658,57 @@ bool auth_limit(const char *id, const char *model, int status, const kv_t *heade
     }
     hold_list_free(&cur);
     file_unlock(fd);
+    return ok;
+}
+
+bool auth_limit(const char *id, const char *model, int status, const kv_t *headers, size_t hcnt, int64_t cooldown_ms, bool *limited_out, char *err, size_t err_n) {
+    *limited_out = false;
+    if (!id || !id[0] || strchr(id, '\t') || strchr(id, '\r') || strchr(id, '\n')) {
+        snprintf(err, err_n, "invalid credential id");
+        return false;
+    }
+    if (model && (strchr(model, '\t') || strchr(model, '\r') || strchr(model, '\n'))) {
+        snprintf(err, err_n, "a model id has no tab or newline");
+        return false;
+    }
+    if (cooldown_ms < 0 || cooldown_ms > AUTH_MAX_COOLDOWN_MS) {
+        snprintf(err, err_n, "cooldown_ms out of range");
+        return false;
+    }
+    if (status != 429 && status != 402) return true;
+    int64_t now = now_ms();
+    int64_t until = now + cooldown_ms;
+    bool has_reset = auth_reset(headers, hcnt, now, &until);
+    bool ok = record_hold(id, model ? model : "", now, until, has_reset, err, err_n);
     if (ok) *limited_out = true;
+    return ok;
+}
+
+bool auth_oauth_disallowed(const char *id, int status, const char *body, int64_t cooldown_ms, bool *disallowed_out, char *err, size_t err_n) {
+    *disallowed_out = false;
+    if (!id || !id[0] || strchr(id, '\t') || strchr(id, '\r') || strchr(id, '\n')) {
+        snprintf(err, err_n, "invalid credential id");
+        return false;
+    }
+    if (cooldown_ms < 0 || cooldown_ms > AUTH_MAX_COOLDOWN_MS) {
+        snprintf(err, err_n, "cooldown_ms out of range");
+        return false;
+    }
+    if (status != 403 || !body || !body[0]) return true;
+    jval_t *root = j_parse(body);
+    if (!root || root->type != J_OBJ) {
+        j_free(root);
+        return true;
+    }
+    jval_t *eobj = j_obj_get(root, "error");
+    jval_t *details = (eobj && eobj->type == J_OBJ) ? j_obj_get(eobj, "details") : NULL;
+    bool match = (details && details->type == J_OBJ &&
+                  strcmp(j_str_at(details, "error_code"), "oauth_not_allowed_for_organization") == 0);
+    j_free(root);
+    if (!match) return true;
+    int64_t now = now_ms();
+    bool ok = record_hold(id, "", now, now + cooldown_ms, false, err, err_n);
+    if (ok) *disallowed_out = true;
     return ok;
 }
 

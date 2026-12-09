@@ -337,7 +337,19 @@ static bool cmd_json_dispatch(int argc, char **argv, const char *sock_path, bool
                 }
                 j_obj_set(req, "status", j_int(st));
                 jval_t *harr = j_arr();
-                for (int i = 4; i < argc; i++) j_arr_push(harr, j_str(argv[i]));
+                for (int i = 4; i < argc; i++) {
+                    if (strcmp(argv[i], "--body") == 0) {
+                        if (i + 1 >= argc) {
+                            j_free(harr);
+                            j_free(req);
+                            snprintf(err, err_n, "--body requires a value");
+                            return false;
+                        }
+                        j_obj_set(req, "body", j_str(argv[++i]));
+                        continue;
+                    }
+                    j_arr_push(harr, j_str(argv[i]));
+                }
                 j_obj_set(req, "headers", harr);
             } else {
                 j_obj_set(req, "duration", j_str(argv[3]));
