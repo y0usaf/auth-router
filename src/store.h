@@ -53,6 +53,7 @@ typedef struct {
     char *provider;
     char *id;
     char *kind;
+    bool ready;
 } cred_t;
 
 typedef struct {
@@ -125,13 +126,13 @@ void auth_line(const login_t *l, const hold_list_t *holds, int64_t now, sb_t *ou
 bool auth_rank(const str_list_t *names, const login_list_t *logins, login_list_t *out, char *err, size_t err_n);
 bool auth_credentials(cred_list_t *out, char *err, size_t err_n);
 bool auth_routable_credentials(cred_list_t *out, char *err, size_t err_n);
-bool auth_provider_pool(const char *provider, cred_list_t *out, char *err, size_t err_n);
 bool auth_credential_pick(const str_list_t *names, const cred_list_t *pool, cred_list_t *out, char *err, size_t err_n);
 
 bool acp_name_ok(const char *name);
 void acp_dir(const char *name, char *out, size_t n);
 bool acp_is(const char *name, const jval_t *entry);
 bool acp_email(const char *name, char *out, size_t n);
+void acp_token_path(const char *name, char *out, size_t n);
 bool acp_signed(const char *name);
 void acp_note(const char *name, char *out, size_t n);
 bool acp_active(char *out, size_t n, bool *has_active, char *err, size_t err_n);

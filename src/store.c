@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static char *xstrdup(const char *s) {
     char *p = strdup(s ? s : "");
@@ -95,7 +96,7 @@ void cred_list_free(cred_list_t *c) {
     memset(c, 0, sizeof(*c));
 }
 
-static void cred_list_push(cred_list_t *c, const char *name, const char *provider, const char *id, const char *kind) {
+static void cred_list_push(cred_list_t *c, const char *name, const char *provider, const char *id, const char *kind, bool ready) {
     if (c->len == c->cap) {
         size_t ncap = c->cap ? c->cap * 2 : 8;
         c->items = realloc(c->items, ncap * sizeof(cred_t));
@@ -106,6 +107,7 @@ static void cred_list_push(cred_list_t *c, const char *name, const char *provide
     c->items[c->len].provider = xstrdup(provider);
     c->items[c->len].id = xstrdup(id);
     c->items[c->len].kind = xstrdup(kind);
+    c->items[c->len].ready = ready;
     c->len++;
 }
 
@@ -971,14 +973,14 @@ bool auth_credential_pick(const str_list_t *names, const cred_list_t *pool, cred
         for (size_t j = 0; j < pool->len; j++) {
             if (!used[j] && strcmp(pool->items[j].name, names->items[i]) == 0) {
                 used[j] = true;
-                cred_list_push(out, pool->items[j].name, pool->items[j].provider, pool->items[j].id, pool->items[j].kind);
+                cred_list_push(out, pool->items[j].name, pool->items[j].provider, pool->items[j].id, pool->items[j].kind, pool->items[j].ready);
                 break;
             }
         }
     }
     for (size_t j = 0; j < pool->len; j++) {
         if (!used[j]) {
-            cred_list_push(out, pool->items[j].name, pool->items[j].provider, pool->items[j].id, pool->items[j].kind);
+            cred_list_push(out, pool->items[j].name, pool->items[j].provider, pool->items[j].id, pool->items[j].kind, pool->items[j].ready);
         }
     }
     free(used);
@@ -1004,7 +1006,7 @@ bool auth_credentials(cred_list_t *out, char *err, size_t err_n) {
     for (size_t i = 0; i < logins.len; i++) {
         char id[256];
         auth_id_for_login(logins.items[i].name, id, sizeof(id));
-        cred_list_push(&pool, logins.items[i].name, "anthropic", id, "login");
+        cred_list_push(&pool, logins.items[i].name, "anthropic", id, "login", true);
     }
     for (size_t i = 0; i < ak->obj_len; i++) {
         const char *name = ak->obj[i].key;
@@ -1014,7 +1016,7 @@ bool auth_credentials(cred_list_t *out, char *err, size_t err_n) {
             const char *prov = ak_provider(name, entry);
             char id[256];
             auth_credential_id(prov, name, id, sizeof(id));
-            cred_list_push(&pool, name, prov, id, kind);
+            cred_list_push(&pool, name, prov, id, kind, strcmp(kind, "acp") != 0 || acp_signed(name));
         }
     }
     bool ok = auth_credential_pick(&names, &pool, out, err, err_n);
@@ -1035,7 +1037,6 @@ bool auth_routable_credentials(cred_list_t *out, char *err, size_t err_n) {
         return false;
     }
     for (size_t i = 0; i < all.len; i++) {
-        if (strcmp(all.items[i].kind, "acp") == 0) continue;
         if (strcmp(all.items[i].kind, "login") == 0) {
             bool fin = false;
             for (size_t j = 0; j < logins.len; j++) {
@@ -1046,36 +1047,7 @@ bool auth_routable_credentials(cred_list_t *out, char *err, size_t err_n) {
             }
             if (!fin) continue;
         }
-        cred_list_push(out, all.items[i].name, all.items[i].provider, all.items[i].id, all.items[i].kind);
-    }
-    cred_list_free(&all);
-    login_list_free(&logins);
-    return true;
-}
-
-bool auth_provider_pool(const char *provider, cred_list_t *out, char *err, size_t err_n) {
-    memset(out, 0, sizeof(*out));
-    login_list_t logins = {0};
-    if (!auth_load(&logins, err, err_n)) return false;
-    cred_list_t all = {0};
-    if (!auth_credentials(&all, err, err_n)) {
-        login_list_free(&logins);
-        return false;
-    }
-    for (size_t i = 0; i < all.len; i++) {
-        if (strcmp(all.items[i].provider, provider) != 0) continue;
-        if (strcmp(all.items[i].kind, "acp") == 0) continue;
-        if (strcmp(all.items[i].kind, "login") == 0) {
-            bool fin = false;
-            for (size_t j = 0; j < logins.len; j++) {
-                if (strcmp(logins.items[j].name, all.items[i].name) == 0 && logins.items[j].access[0]) {
-                    fin = true;
-                    break;
-                }
-            }
-            if (!fin) continue;
-        }
-        cred_list_push(out, all.items[i].name, all.items[i].provider, all.items[i].id, all.items[i].kind);
+        cred_list_push(out, all.items[i].name, all.items[i].provider, all.items[i].id, all.items[i].kind, all.items[i].ready);
     }
     cred_list_free(&all);
     login_list_free(&logins);
@@ -1090,10 +1062,21 @@ bool acp_name_ok(const char *name) {
     return true;
 }
 
+static const char *acp_env(const char *k) {
+    const char *v = getenv(k);
+    return v && v[0] ? v : NULL;
+}
+
 void acp_dir(const char *name, char *out, size_t n) {
-    char dir[1024];
-    state_dir(dir, sizeof(dir));
-    snprintf(out, n, "%s/antigravity/%s", dir, name);
+    const char *v;
+    if ((v = acp_env("AUTH_ROUTER_ACP_DIR"))) snprintf(out, n, "%s/%s", v, name);
+    else if ((v = acp_env("XDG_DATA_HOME"))) snprintf(out, n, "%s/omp/antigravity-acp/%s", v, name);
+    else if ((v = acp_env("HOME"))) snprintf(out, n, "%s/.local/share/omp/antigravity-acp/%s", v, name);
+    else {
+        char dir[1024];
+        state_dir(dir, sizeof(dir));
+        snprintf(out, n, "%s/antigravity/%s", dir, name);
+    }
 }
 
 bool acp_is(const char *name, const jval_t *entry) {
@@ -1101,32 +1084,54 @@ bool acp_is(const char *name, const jval_t *entry) {
            strcmp(ak_provider(name, entry), ACP_PROVIDER) == 0;
 }
 
-bool acp_email(const char *name, char *out, size_t n) {
-    out[0] = '\0';
-    char rel[256];
-    snprintf(rel, sizeof(rel), "/antigravity/%s/crest-login.json", name);
-    char path[1024];
-    state_path(rel, path, sizeof(path));
+static jval_t *acp_marker(const char *name) {
+    char dir[1024], path[1100];
+    acp_dir(name, dir, sizeof(dir));
+    snprintf(path, sizeof(path), "%s/crest-login.json", dir);
     char *text = NULL;
-    if (!file_read(path, &text, NULL, NULL)) return false;
+    if (!file_read(path, &text, NULL, NULL)) return NULL;
     jval_t *j = j_parse(text);
     free(text);
+    if (j && j->type != J_OBJ) {
+        j_free(j);
+        return NULL;
+    }
+    return j;
+}
+
+bool acp_email(const char *name, char *out, size_t n) {
+    out[0] = '\0';
+    jval_t *j = acp_marker(name);
     if (!j) return false;
-    const char *e = j_str_at(j, "email");
-    snprintf(out, n, "%s", e);
+    snprintf(out, n, "%s", j_str_at(j, "email"));
     j_free(j);
     return out[0] != '\0';
 }
 
+void acp_token_path(const char *name, char *out, size_t n) {
+    char dir[1024];
+    acp_dir(name, dir, sizeof(dir));
+    snprintf(out, n, "%s/antigravity-cli/antigravity-oauth-token", dir);
+}
+
 bool acp_signed(const char *name) {
-    char email[256];
-    return acp_email(name, email, sizeof(email));
+    jval_t *j = acp_marker(name);
+    if (!j) return false;
+    jval_t *sg = j_obj_get(j, "signed");
+    bool marked = (sg && sg->type == J_BOOL && sg->b) || j_str_at(j, "email")[0];
+    j_free(j);
+    if (!marked) return false;
+    char tok[1100];
+    acp_token_path(name, tok, sizeof(tok));
+    struct stat st;
+    return stat(tok, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
 }
 
 void acp_note(const char *name, char *out, size_t n) {
     char email[256];
-    if (acp_email(name, email, sizeof(email))) snprintf(out, n, "signed in as %s", email);
-    else snprintf(out, n, "not signed in");
+    if (!acp_signed(name)) snprintf(out, n, "not signed in");
+    else if (acp_email(name, email, sizeof(email))) snprintf(out, n, "signed in as %s", email);
+    else snprintf(out, n, "signed in");
 }
 
 bool acp_active(char *out, size_t n, bool *has_active, char *err, size_t err_n) {
@@ -1229,7 +1234,8 @@ static bool acp_email_ok(const char *email) {
 
 bool acp_confirm(const char *name, const char *email, char *err, size_t err_n) {
     if (!acp_free(name, err, err_n)) return false;
-    if (!acp_email_ok(email)) {
+    bool real = acp_email_ok(email);
+    if (!real && strcmp(email, name) != 0) {
         snprintf(err, err_n, "'%s' is not a Google account; %s is not active", email, name);
         return false;
     }
@@ -1237,7 +1243,8 @@ bool acp_confirm(const char *name, const char *email, char *err, size_t err_n) {
     jval_t *m = j_obj();
     j_obj_set(m, "version", j_int(2));
     j_obj_set(m, "provider", j_str("antigravity-cli"));
-    j_obj_set(m, "email", j_str(email));
+    j_obj_set(m, "signed", j_bool(true));
+    if (real) j_obj_set(m, "email", j_str(email));
     sb_t sb;
     sb_init(&sb);
     j_emit(m, &sb);

@@ -559,11 +559,10 @@ static int b64url_val(char c) {
     return -1;
 }
 
-static int64_t cursor_expiry(const char *token) {
-    int64_t fallback = now_ms() + 3600 * 1000;
+jval_t *jwt_claims(const char *token) {
     const char *a = token ? strchr(token, '.') : NULL;
     const char *b = a ? strchr(a + 1, '.') : NULL;
-    if (!b || strchr(b + 1, '.')) return fallback;
+    if (!b || strchr(b + 1, '.')) return NULL;
     size_t n = (size_t)(b - (a + 1));
     char *raw = malloc(n + 1);
     if (!raw) abort();
@@ -575,7 +574,7 @@ static int64_t cursor_expiry(const char *token) {
         int v = b64url_val(*p);
         if (v < 0) {
             free(raw);
-            return fallback;
+            return NULL;
         }
         acc = (acc << 6) | (uint32_t)v;
         bits += 6;
@@ -587,6 +586,12 @@ static int64_t cursor_expiry(const char *token) {
     raw[len] = '\0';
     jval_t *j = j_parse(raw);
     free(raw);
+    return j;
+}
+
+static int64_t cursor_expiry(const char *token) {
+    int64_t fallback = now_ms() + 3600 * 1000;
+    jval_t *j = jwt_claims(token);
     jval_t *exp = j && j->type == J_OBJ ? j_obj_get(j, "exp") : NULL;
     int64_t out = fallback;
     if (exp && exp->type == J_INT && exp->i >= 0 && exp->i <= 253402300799LL) {

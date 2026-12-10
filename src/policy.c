@@ -73,18 +73,22 @@ bool policy_route(const route_req_t *req, policy_res_t *out, char *err, size_t e
     bool has_primary_wait = false;
     int64_t primary_min_wait_ms = 0;
     int64_t ready_cnt = 0;
+    bool acp_route = false;
+    bool acp_signed_seen = false;
 
     size_t pool_len = req->pool ? req->pool->len : 0;
 
     for (size_t i = 0; i < req->route_cnt; i++) {
         const route_cand_t *rc = &req->routes[i];
         if (excl && strcmp(rc->provider, excl) == 0) continue;
+        if (strcmp(rc->provider, ACP_PROVIDER) == 0) acp_route = true;
 
         for (size_t j = 0; j < pool_len; j++) {
             const cred_t *c = &req->pool->items[j];
             if (!c->name || !c->provider || !c->id || !c->kind) continue;
-            if (strcmp(c->kind, "acp") == 0) continue;
             if (strcmp(c->provider, rc->provider) != 0) continue;
+            if (!c->ready) continue;
+            if (strcmp(c->kind, "acp") == 0) acp_signed_seen = true;
 
             bool unavail = is_model_unavail(req->unavail, c->id, rc->model);
             int64_t hold_until = effective_hold_until(req->holds, c->id, rc->model, req->now_ms);
@@ -148,6 +152,7 @@ bool policy_route(const route_req_t *req, policy_res_t *out, char *err, size_t e
         out->retry_ms = has_wait ? min_wait_ms : 0;
         out->retry_s = (has_wait && min_wait_ms > 0) ? ((min_wait_ms + 999) / 1000) : 0;
         out->ready_cnt = 0;
+        out->acp_unsigned = !has_wait && acp_route && !acp_signed_seen;
     }
 
     return true;

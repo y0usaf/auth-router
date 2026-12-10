@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -42,100 +43,64 @@ static void fail(const char *msg) {
     fprintf(stderr, "auth-router: %s\n", msg ? msg : "error");
 }
 
-static bool capture_cmd_stdout(char *const argv[], char **out, char *err, size_t err_n) {
-    *out = NULL;
-    int pfd[2];
-    if (pipe(pfd) != 0) {
-        snprintf(err, err_n, "pipe: %s", strerror(errno));
-        return false;
-    }
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
-        snprintf(err, err_n, "fork: %s", strerror(errno));
-        return false;
-    }
-    if (pid == 0) {
-        close(pfd[0]);
-        dup2(pfd[1], STDOUT_FILENO);
-        close(pfd[1]);
-        execvp(argv[0], argv);
-        _exit(127);
-    }
-    close(pfd[1]);
-    sb_t sb;
-    sb_init(&sb);
-    char buf[4096];
-    for (;;) {
-        ssize_t r = read(pfd[0], buf, sizeof(buf));
-        if (r > 0) sb_putn(&sb, buf, (size_t)r);
-        else if (r == 0) break;
-        else if (errno != EINTR) break;
-    }
-    close(pfd[0]);
-    int st = 0;
-    waitpid(pid, &st, 0);
-    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
-        sb_free(&sb);
-        snprintf(err, err_n, "command %s exited with status %d", argv[0], WIFEXITED(st) ? WEXITSTATUS(st) : -1);
-        return false;
-    }
-    *out = sb.data;
-    return true;
-}
-
-static bool run_cmd_interactive(char *const argv[], char *err, size_t err_n) {
+static bool run_agy_login(const char *dir, char *err, size_t err_n) {
+    const char *bin = getenv("AGY_BIN");
+    if (!bin || !bin[0]) bin = "agy";
+    char *argv[] = {(char *)bin, "acp", "--gemini-dir", (char *)dir, "--login", NULL};
     pid_t pid = fork();
     if (pid < 0) {
         snprintf(err, err_n, "fork: %s", strerror(errno));
         return false;
     }
     if (pid == 0) {
-        execvp(argv[0], argv);
+        static const char *const drop[] = {
+            "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT",
+            "GEMINI_API_KEY", "GOOGLE_API_KEY"
+        };
+        for (size_t i = 0; i < sizeof(drop) / sizeof(drop[0]); i++) unsetenv(drop[i]);
+        setenv("SSH_TTY", "agy-acp-file-auth", 1);
+        execvp(bin, argv);
+        fprintf(stderr, "auth-router: %s: %s\n", bin, strerror(errno));
         _exit(127);
     }
     int st = 0;
     while (waitpid(pid, &st, 0) < 0) {
-        if (errno != EINTR) break;
+        if (errno != EINTR) {
+            snprintf(err, err_n, "waitpid: %s", strerror(errno));
+            return false;
+        }
     }
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
-        snprintf(err, err_n, "%s failed", argv[0]);
+        snprintf(err, err_n, "%s acp --login exited with status %d", bin, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
         return false;
     }
     return true;
 }
 
-static bool extract_antigravity_snapshots(str_list_t *emails, str_list_t *blobs, char *err, size_t err_n) {
-    memset(emails, 0, sizeof(*emails));
-    memset(blobs, 0, sizeof(*blobs));
-    char *argv[] = {"omp", "auth", "export", NULL};
-    char *raw = NULL;
-    if (!capture_cmd_stdout(argv, &raw, err, err_n)) return false;
-    jval_t *root = j_parse(raw ? raw : "");
-    free(raw);
-    if (!root || root->type != J_OBJ) {
-        j_free(root);
-        snprintf(err, err_n, "invalid JSON from omp auth export");
-        return false;
+static void acp_token_label(const char *tok_path, const char *name, char *out, size_t n) {
+    snprintf(out, n, "%s", name);
+    char *text = NULL;
+    if (!file_read(tok_path, &text, NULL, NULL)) return;
+    jval_t *j = j_parse(text);
+    free(text);
+    if (!j || j->type != J_OBJ) {
+        j_free(j);
+        return;
     }
-    jval_t *creds = j_obj_get(root, "credentials");
-    if (creds && creds->type == J_ARR) {
-        for (size_t i = 0; i < creds->arr_len; i++) {
-            const jval_t *it = creds->arr[i];
-            if (!it || it->type != J_OBJ) continue;
-            if (strcmp(j_str_at(it, "provider"), "antigravity-cli") != 0) continue;
-            jval_t *cred = j_obj_get(it, "credential");
-            if (!cred || cred->type != J_OBJ) continue;
-            const char *em = j_str_at(cred, "email");
-            char *blob = j_show(cred);
-            str_list_push(emails, em);
-            str_list_push(blobs, blob ? blob : "");
-            free(blob);
+    const char *em = j_str_at(j, "id_token_email");
+    if (em[0]) {
+        snprintf(out, n, "%s", em);
+    } else {
+        const char *idt = j_str_at(j, "id_token");
+        jval_t *inner = j_obj_get(j, "token");
+        if (!idt[0] && inner && inner->type == J_OBJ) idt = j_str_at(inner, "id_token");
+        jval_t *claims = idt[0] ? jwt_claims(idt) : NULL;
+        if (claims && claims->type == J_OBJ && j_str_at(claims, "email")[0]) {
+            snprintf(out, n, "%s", j_str_at(claims, "email"));
         }
+        j_free(claims);
     }
-    j_free(root);
-    return true;
+    j_free(j);
 }
 
 static bool cmd_acp_signin_native(const char *name, char *err, size_t err_n) {
@@ -143,70 +108,42 @@ static bool cmd_acp_signin_native(const char *name, char *err, size_t err_n) {
         snprintf(err, err_n, "invalid Antigravity account name: %s", name);
         return false;
     }
-    jval_t *existing = NULL;
-    if (!ak_get(name, &existing, err, err_n)) return false;
-    if (!existing) {
-        if (!acp_add(name, err, err_n)) return false;
-    } else {
-        bool is_a = acp_is(name, existing);
-        j_free(existing);
-        if (!is_a) {
-            snprintf(err, err_n, "%s is already used by another provider", name);
-            return false;
-        }
-    }
-    if (!acp_activate(name, err, err_n)) return false;
-
-    str_list_t before_em = {0};
-    str_list_t before_bl = {0};
-    if (!extract_antigravity_snapshots(&before_em, &before_bl, err, err_n)) return false;
-
-    printf("Signing %s in with omp login antigravity-cli\n", name);
-    char *login_argv[] = {"omp", "login", "antigravity-cli", NULL};
-    if (!run_cmd_interactive(login_argv, err, err_n)) {
-        str_list_free(&before_em);
-        str_list_free(&before_bl);
-        snprintf(err, err_n, "Google sign-in for %s did not finish; %s is not active.", name, name);
+    if (!acp_add(name, err, err_n)) return false;
+    char dir[1024], cli_dir[1100], tok[1100];
+    acp_dir(name, dir, sizeof(dir));
+    snprintf(cli_dir, sizeof(cli_dir), "%s/antigravity-cli", dir);
+    acp_token_path(name, tok, sizeof(tok));
+    if (!ensure_dir(cli_dir, 0700) || chmod(dir, 0700) != 0 || chmod(cli_dir, 0700) != 0) {
+        snprintf(err, err_n, "%s: %s", cli_dir, strerror(errno));
         return false;
     }
 
-    str_list_t after_em = {0};
-    str_list_t after_bl = {0};
-    if (!extract_antigravity_snapshots(&after_em, &after_bl, err, err_n)) {
-        str_list_free(&before_em);
-        str_list_free(&before_bl);
+    printf("Signing %s in with agy acp --gemini-dir %s --login\n", name, dir);
+    fflush(stdout);
+    if (!run_agy_login(dir, err, err_n)) {
+        char why[256];
+        snprintf(why, sizeof(why), "%s", err);
+        snprintf(err, err_n, "Google sign-in for %s did not finish (%s)", name, why);
         return false;
     }
 
-    char found_email[256];
-    found_email[0] = '\0';
-    int changed = 0;
-    for (size_t i = 0; i < after_bl.len; i++) {
-        bool existed = false;
-        for (size_t j = 0; j < before_bl.len; j++) {
-            if (strcmp(after_em.items[i], before_em.items[j]) == 0 &&
-                strcmp(after_bl.items[i], before_bl.items[j]) == 0) {
-                existed = true;
-                break;
-            }
-        }
-        if (!existed) {
-            snprintf(found_email, sizeof(found_email), "%s", after_em.items[i]);
-            changed++;
-        }
-    }
-
-    str_list_free(&before_em);
-    str_list_free(&before_bl);
-    str_list_free(&after_em);
-    str_list_free(&after_bl);
-
-    if (changed != 1 || !found_email[0]) {
-        snprintf(err, err_n, "Google sign-in for %s changed %d logins in omp; %s is unchanged.", name, changed, name);
+    struct stat st;
+    if (stat(tok, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size == 0) {
+        snprintf(err, err_n, "agy exited without writing %s; %s is not signed in", tok, name);
         return false;
     }
-    if (!acp_confirm(name, found_email, err, err_n)) return false;
-    printf("%s is signed in as %s and is the active Antigravity account.\n", name, found_email);
+    if ((st.st_mode & 0777) != 0600 && chmod(tok, 0600) != 0) {
+        snprintf(err, err_n, "%s: %s", tok, strerror(errno));
+        return false;
+    }
+
+    char label[256];
+    acp_token_label(tok, name, label, sizeof(label));
+    if (!acp_confirm(name, label, err, err_n)) {
+        if (strcmp(label, name) == 0 || !acp_confirm(name, name, err, err_n)) return false;
+        snprintf(label, sizeof(label), "%s", name);
+    }
+    printf("%s is signed in as %s and is the active Antigravity account.\n", name, label);
     return true;
 }
 
@@ -388,7 +325,7 @@ static bool cmd_json_dispatch(int argc, char **argv, const char *sock_path, bool
     j_free(req);
     if (!ok) return false;
     bool rok = resp_check_ok(resp, err, err_n);
-    if (rok) print_json(resp);
+    if (rok || (strcmp(sub, "token") == 0 && resp && resp->type == J_OBJ)) print_json(resp);
     j_free(resp);
     return rok;
 }

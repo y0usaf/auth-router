@@ -670,6 +670,7 @@ def test_unfinished_and_acp_filtering(bin_path, tmp_dir):
 
     r2 = run_cmd(bin_path, ["--direct", "token", "antigravity-acp", "gemini-4-neon", "--json"], env=env, check=False)
     assert r2.returncode != 0, f"acp entry must not be selected by token: {r2.stdout}"
+    assert "no signed-in antigravity-acp account" in r2.stderr, r2.stderr
 
     r3 = json.loads(
         run_cmd(
@@ -680,6 +681,255 @@ def test_unfinished_and_acp_filtering(bin_path, tmp_dir):
     )
     assert r3["ok"] is True and r3["provider"] == "anthropic" and r3["login_id"] == "good", r3
     print("PASS unfinished login + acp filtering")
+
+
+def acp_seed(root, name, email=None, signed=True, token=True):
+    d = os.path.join(root, name)
+    os.makedirs(os.path.join(d, "antigravity-cli"), mode=0o700, exist_ok=True)
+    marker = {"version": 2, "provider": "antigravity-cli"}
+    if signed:
+        marker["signed"] = True
+    if email:
+        marker["email"] = email
+    with open(os.path.join(d, "crest-login.json"), "w") as f:
+        json.dump(marker, f)
+    if token:
+        with open(os.path.join(d, "antigravity-cli", "antigravity-oauth-token"), "w") as f:
+            json.dump({"token": {"access_token": f"agy-acc-{name}", "refresh_token": f"agy-ref-{name}"}}, f)
+    return d
+
+
+def test_acp_dir_resolution(bin_path, tmp_dir):
+    sdir = os.path.join(tmp_dir, "acpdir_state")
+    os.makedirs(sdir, mode=0o700, exist_ok=True)
+    with open(os.path.join(sdir, "auth.json"), "w") as f:
+        json.dump({"agy1": {"type": "acp", "provider": "antigravity-acp"}}, f)
+    home = os.path.join(tmp_dir, "acpdir_home")
+    xdg = os.path.join(tmp_dir, "acpdir_xdg")
+    over = os.path.join(tmp_dir, "acpdir_override")
+    cases = [
+        ({"AUTH_ROUTER_ACP_DIR": over, "XDG_DATA_HOME": xdg, "HOME": home}, os.path.join(over, "agy1")),
+        ({"AUTH_ROUTER_ACP_DIR": "", "XDG_DATA_HOME": xdg, "HOME": home}, os.path.join(xdg, "omp", "antigravity-acp", "agy1")),
+        ({"XDG_DATA_HOME": "", "HOME": home}, os.path.join(home, ".local", "share", "omp", "antigravity-acp", "agy1")),
+        ({}, os.path.join(sdir, "antigravity", "agy1")),
+    ]
+    for extra, want in cases:
+        env = dict({"AUTH_ROUTER_STATE_DIR": sdir}, **extra)
+        got = json.loads(run_cmd(bin_path, ["--direct", "json", "antigravity", "agy1"], env=env).stdout)
+        assert got["dir"] == want, (extra, got, want)
+    for p in (home, xdg, over):
+        assert not os.path.exists(p), f"acp_dir lookup must not create {p}"
+    print("PASS acp_dir resolution AUTH_ROUTER_ACP_DIR > XDG_DATA_HOME > HOME > state dir")
+
+
+def test_acp_multi_instance(bin_path, tmp_dir):
+    sdir = os.path.join(tmp_dir, "acp_multi_state")
+    root = os.path.join(tmp_dir, "acp_multi_root")
+    os.makedirs(sdir, mode=0o700, exist_ok=True)
+    names = ["agy3", "agy4", "agy1", "agy2"]
+    with open(os.path.join(sdir, "auth.json"), "w") as f:
+        json.dump({n: {"type": "acp", "provider": "antigravity-acp"} for n in names}, f)
+    with open(os.path.join(sdir, "order"), "w") as f:
+        f.write("\n".join(names) + "\n")
+    acp_seed(root, "agy1", email="agy1@example.com")
+    acp_seed(root, "agy2", email=None)
+    acp_seed(root, "agy3", email="agy3@example.com", token=False)
+    acp_seed(root, "agy4", signed=False)
+    env = {"AUTH_ROUTER_STATE_DIR": sdir, "AUTH_ROUTER_ACP_DIR": root}
+
+    def tok():
+        p = run_cmd(bin_path, ["--direct", "json", "token", "antigravity-acp", "gemini-4-neon"], env=env)
+        for secret in ("agy-acc-", "agy-ref-"):
+            assert secret not in p.stdout, p.stdout
+        return json.loads(p.stdout)
+
+    r = tok()
+    assert r["ok"] is True and r["http_status"] == 200, r
+    assert r["id"] == "antigravity-acp:agy1" and r["login"] == "agy1" and r["login_id"] == "agy1", r
+    assert r["provider"] == "antigravity-acp" and r["kind"] == "acp", r
+    assert r["acp_dir"] == os.path.join(root, "agy1") and r["email"] == "agy1@example.com", r
+    assert "access" not in r and "api_key" not in r, r
+    assert r["ready_cnt"] == 2, r
+
+    plain = run_cmd(bin_path, ["--direct", "token", "antigravity-acp", "gemini-4-neon"], env=env)
+    assert plain.stdout.strip() == os.path.join(root, "agy1"), plain.stdout
+
+    lst = json.loads(run_cmd(bin_path, ["--direct", "json", "list"], env=env).stdout)
+    notes = {c["name"]: c.get("note") for c in lst["credentials"]}
+    assert notes == {"agy1": "signed in as agy1@example.com", "agy2": "signed in", "agy3": "not signed in", "agy4": "not signed in"}, notes
+
+    run_cmd(bin_path, ["--direct", "top", "agy2"], env=env)
+    assert tok()["login"] == "agy2"
+    rot = run_cmd(bin_path, ["--direct", "rotate", "antigravity-acp"], env=env).stdout
+    assert rot.strip() == "rotated agy2", rot
+    assert tok()["login"] == "agy1"
+    run_cmd(bin_path, ["--direct", "order"] + names, env=env)
+    assert tok()["login"] == "agy1"
+    rt = json.loads(run_cmd(bin_path, ["--direct", "route", "antigravity-acp:gemini-4-neon", "anthropic:claude-opus-5-5", "--json"], env=env).stdout)
+    assert rt["login"] == "agy1" and rt["acp_dir"] == os.path.join(root, "agy1") and rt["is_fallback"] is False, rt
+
+    c1 = json.loads(run_cmd(bin_path, ["--direct", "cool", "agy1", "gemini-4-neon", "60s", "--status", "429"], env=env).stdout)
+    assert c1["id"] == "antigravity-acp:agy1" and c1["limited"] is True, c1
+    r2 = tok()
+    assert r2["login"] == "agy2" and r2["id"] == "antigravity-acp:agy2" and r2["kind"] == "acp", r2
+    assert r2["acp_dir"] == os.path.join(root, "agy2") and "email" not in r2, r2
+    other = json.loads(run_cmd(bin_path, ["--direct", "json", "token", "antigravity-acp", "gemini-4-flash"], env=env).stdout)
+    assert other["login"] == "agy1", other
+
+    sock = os.path.join(tmp_dir, "acp_multi.sock")
+    proc = subprocess.Popen(
+        [bin_path, "daemon", "--socket", sock, "--state-dir", sdir, "--no-bg-refresh"],
+        env=dict(env, PATH=os.environ.get("PATH", "/usr/bin:/bin")), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        wait_for_daemon(bin_path, sock, env)
+        ipc = lambda o: unix_rpc_raw(sock, json.dumps(dict(o, v=1)))
+        t = ipc({"op": "token", "provider": "antigravity-acp", "model": "gemini-4-neon"})
+        assert t["ok"] is True and t["login"] == "agy2" and t["acp_dir"] == os.path.join(root, "agy2"), t
+        c2 = ipc({"op": "cool", "id": "antigravity-acp:agy2", "model": "gemini-4-neon", "duration": "90s", "status": 429})
+        assert c2["ok"] is True and c2["id"] == "antigravity-acp:agy2" and c2["limited"] is True, c2
+        h = ipc({"op": "token", "provider": "antigravity-acp", "model": "gemini-4-neon"})
+        assert h["ok"] is True and h["http_status"] == 429 and h["status"] == 429, h
+        assert h["error"] == "no login can serve the call" and h["login_id"] == "", h
+        assert 50000 <= h["retry_ms"] <= 60000 and h["retry_s"] == h["retry"] and h["retry"] > 0, h
+        assert "reason" not in h, h
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+
+    hp = run_cmd(bin_path, ["--direct", "json", "token", "antigravity-acp", "gemini-4-neon"], env=env)
+    held = json.loads(hp.stdout)
+    assert hp.returncode == 0 and held["http_status"] == 429 and 0 < held["retry"] <= 60, held
+    pt = run_cmd(bin_path, ["--direct", "token", "antigravity-acp", "gemini-4-neon"], env=env, check=False)
+    assert pt.returncode == 1 and "http 429" in pt.stderr, pt.stderr
+
+    late = int(time.time() * 1000) + 120000
+    rl = json.loads(run_cmd(bin_path, ["--direct", "token", "antigravity-acp", "gemini-4-neon", "--now-ms", str(late), "--json"], env=env).stdout)
+    assert rl["login"] == "agy1", rl
+
+    sdir2 = os.path.join(tmp_dir, "acp_none_state")
+    os.makedirs(sdir2, mode=0o700, exist_ok=True)
+    env2 = {"AUTH_ROUTER_STATE_DIR": sdir2, "AUTH_ROUTER_ACP_DIR": root}
+    for state in ({}, {"agy3": {"type": "acp", "provider": "antigravity-acp"}, "agy4": {"type": "acp", "provider": "antigravity-acp"}}):
+        with open(os.path.join(sdir2, "auth.json"), "w") as f:
+            json.dump(state, f)
+        np = run_cmd(bin_path, ["--direct", "json", "token", "antigravity-acp", "gemini-4-neon"], env=env2, check=False)
+        assert np.returncode == 1, np
+        n = json.loads(np.stdout)
+        assert n["ok"] is False and n["reason"] == "not_signed_in" and n["provider"] == "antigravity-acp", n
+        assert "no signed-in antigravity-acp account" in n["error"] and n["retry"] == 0, n
+    print("PASS antigravity-acp multi-instance select/rotate/cool/held/not-signed-in")
+
+
+def test_acp_native_login(bin_path, tmp_dir):
+    base = os.path.join(tmp_dir, "acp_login")
+    sdir = os.path.join(base, "state")
+    home = os.path.join(base, "home")
+    xdg = os.path.join(base, "xdg")
+    fakebin = os.path.join(base, "bin")
+    log = os.path.join(base, "agy.log")
+    omp_log = os.path.join(base, "omp.log")
+    for d in (sdir, home, fakebin):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+    agy = os.path.join(fakebin, "fake-agy")
+    with open(agy, "w") as f:
+        f.write(f"""#!{sys.executable}
+import base64, json, os, sys
+keys = ["SSH_TTY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_QUOTA_PROJECT", "GEMINI_API_KEY", "GOOGLE_API_KEY", "KEEP_ME"]
+with open({log!r}, "a") as f:
+    f.write(json.dumps({{"argv": sys.argv[1:], "env": {{k: os.environ.get(k) for k in keys}}}}) + "\\n")
+mode = os.environ.get("FAKE_AGY_MODE", "email")
+if mode == "fail":
+    sys.exit(3)
+if mode == "notoken":
+    sys.exit(0)
+d = os.path.join(sys.argv[3], "antigravity-cli")
+os.makedirs(d, exist_ok=True)
+tok = {{"token": {{"access_token": "agy-secret-access", "refresh_token": "agy-secret-refresh", "token_type": "Bearer"}}, "auth_method": "consumer"}}
+if mode == "email":
+    tok["id_token_email"] = os.environ["FAKE_AGY_EMAIL"]
+elif mode == "jwt":
+    claims = base64.urlsafe_b64encode(json.dumps({{"email": os.environ["FAKE_AGY_EMAIL"]}}).encode()).decode().rstrip("=")
+    tok["token"]["id_token"] = "eyJhbGciOiJub25lIn0." + claims + ".sig"
+p = os.path.join(d, "antigravity-oauth-token")
+with open(p, "w") as f:
+    json.dump(tok, f)
+os.chmod(p, 0o644)
+""")
+    os.chmod(agy, 0o755)
+    omp = os.path.join(fakebin, "omp")
+    with open(omp, "w") as f:
+        f.write(f"#!{sys.executable}\nimport sys\nopen({omp_log!r}, 'a').write(' '.join(sys.argv) + '\\n')\n")
+    os.chmod(omp, 0o755)
+
+    env = {
+        "PATH": fakebin + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
+        "AUTH_ROUTER_STATE_DIR": sdir,
+        "HOME": home,
+        "XDG_DATA_HOME": xdg,
+        "AGY_BIN": agy,
+        "KEEP_ME": "kept",
+        "GOOGLE_APPLICATION_CREDENTIALS": "/adc.json",
+        "GOOGLE_CLOUD_PROJECT": "proj",
+        "GOOGLE_CLOUD_QUOTA_PROJECT": "qproj",
+        "GEMINI_API_KEY": "gem-key",
+        "GOOGLE_API_KEY": "goog-key",
+    }
+
+    def login(name, mode, email=""):
+        return run_cmd(bin_path, ["login", "antigravity-acp", name], env=dict(env, FAKE_AGY_MODE=mode, FAKE_AGY_EMAIL=email), check=False)
+
+    def calls():
+        with open(log) as f:
+            return [json.loads(l) for l in f if l.strip()]
+
+    root = os.path.join(xdg, "omp", "antigravity-acp")
+    p1 = login("agy1", "email", "agy1@example.com")
+    assert p1.returncode == 0, (p1.stdout, p1.stderr)
+    d1 = os.path.join(root, "agy1")
+    c = calls()[-1]
+    assert c["argv"] == ["acp", "--gemini-dir", d1, "--login"], c
+    assert c["env"] == {"SSH_TTY": "agy-acp-file-auth", "GOOGLE_APPLICATION_CREDENTIALS": None, "GOOGLE_CLOUD_PROJECT": None,
+                        "GOOGLE_CLOUD_QUOTA_PROJECT": None, "GEMINI_API_KEY": None, "GOOGLE_API_KEY": None, "KEEP_ME": "kept"}, c
+    tokf = os.path.join(d1, "antigravity-cli", "antigravity-oauth-token")
+    assert stat.S_IMODE(os.stat(tokf).st_mode) == 0o600, oct(os.stat(tokf).st_mode)
+    assert stat.S_IMODE(os.stat(d1).st_mode) == 0o700 and stat.S_IMODE(os.stat(os.path.dirname(tokf)).st_mode) == 0o700
+    with open(os.path.join(d1, "crest-login.json")) as f:
+        marker = json.load(f)
+    assert marker == {"version": 2, "provider": "antigravity-cli", "signed": True, "email": "agy1@example.com"}, marker
+    with open(os.path.join(sdir, "auth.json")) as f:
+        aj = json.load(f)
+    assert aj == {"agy1": {"provider": "antigravity-acp", "type": "acp"}}, aj
+    for blob in (p1.stdout, p1.stderr, json.dumps(aj), json.dumps(marker)):
+        assert "agy-secret" not in blob and "eyJ" not in blob, blob
+
+    p2 = login("agy2", "jwt", "agy2@example.com")
+    assert p2.returncode == 0, (p2.stdout, p2.stderr)
+    p3 = login("agy3", "plain")
+    assert p3.returncode == 0, (p3.stdout, p3.stderr)
+    with open(os.path.join(root, "agy3", "crest-login.json")) as f:
+        assert json.load(f) == {"version": 2, "provider": "antigravity-cli", "signed": True}
+    pf = login("agy5", "fail")
+    assert pf.returncode != 0 and "status 3" in pf.stderr, pf.stderr
+    pn = login("agy6", "notoken")
+    assert pn.returncode != 0 and "without writing" in pn.stderr, pn.stderr
+    pb = login("../x", "email", "x@example.com")
+    assert pb.returncode != 0, pb
+    assert len(calls()) == 5, calls()
+
+    run_cmd(bin_path, ["--direct", "order", "agy1", "agy2", "agy3", "agy5", "agy6"], env=env)
+    lst = json.loads(run_cmd(bin_path, ["--direct", "json", "list"], env=env).stdout)
+    notes = {x["name"]: x["note"] for x in lst["credentials"]}
+    assert notes == {"agy1": "signed in as agy1@example.com", "agy2": "signed in as agy2@example.com", "agy3": "signed in",
+                     "agy5": "not signed in", "agy6": "not signed in"}, notes
+    t = json.loads(run_cmd(bin_path, ["--direct", "json", "token", "antigravity-acp", "gemini-4-neon"], env=env).stdout)
+    assert t["login"] == "agy1" and t["acp_dir"] == d1, t
+    run_cmd(bin_path, ["--direct", "cool", "antigravity-acp:agy1", "gemini-4-neon", "60s", "--status", "429"], env=env)
+    t2 = json.loads(run_cmd(bin_path, ["--direct", "json", "token", "antigravity-acp", "gemini-4-neon"], env=env).stdout)
+    assert t2["login"] == "agy2" and t2["email"] == "agy2@example.com" and t2["acp_dir"] == os.path.join(root, "agy2"), t2
+    assert not os.path.exists(omp_log), "auth-router must never invoke omp"
+    assert not os.path.exists(os.path.join(home, ".local")), "XDG_DATA_HOME must win over HOME"
+    print("PASS native agy acp --login: argv, file-auth env, no token copy, zero omp calls")
 
 
 def test_daemon_rss_ceiling(bin_path, tmp_dir):
@@ -2278,6 +2528,9 @@ def main():
         test_aba_and_half_close(bin_path, tmp)
         test_proactive_bg_refresh(bin_path, tmp)
         test_unfinished_and_acp_filtering(bin_path, tmp)
+        test_acp_dir_resolution(bin_path, tmp)
+        test_acp_multi_instance(bin_path, tmp)
+        test_acp_native_login(bin_path, tmp)
         test_daemon_rss_ceiling(bin_path, tmp)
         test_cross_provider_routing_and_chunking(bin_path, tmp)
         test_crest_auth_compat(bin_path, tmp)

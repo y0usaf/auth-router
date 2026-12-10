@@ -33,6 +33,7 @@ typedef struct {
 } oa_dev_t;
 
 void oa_tok_free(oa_tok_t *t);
+jval_t *jwt_claims(const char *token);
 
 bool oa_known(const char *id);
 const char *oa_flow_kind(const char *id);

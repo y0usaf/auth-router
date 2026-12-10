@@ -217,6 +217,8 @@ static bool fill_cred_secret(const cred_t *c, jval_t *out, bool refresh_sync, ch
     if (strcmp(c->kind, "acp") == 0) {
         char dir[1024];
         acp_dir(c->name, dir, sizeof(dir));
+        j_obj_set(out, "id", j_str(c->id));
+        j_obj_set(out, "kind", j_str(c->kind));
         j_obj_set(out, "acp_dir", j_str(dir));
         char em[256];
         if (acp_email(c->name, em, sizeof(em))) {
@@ -511,6 +513,7 @@ static bool eval_route_plan(const jval_t *req,
                 selected_cred_out->provider = strdup(ordered_creds.items[i].provider);
                 selected_cred_out->id = strdup(ordered_creds.items[i].id);
                 selected_cred_out->kind = strdup(ordered_creds.items[i].kind);
+                selected_cred_out->ready = ordered_creds.items[i].ready;
                 *has_cred_out = true;
                 break;
             }
@@ -533,6 +536,15 @@ static void cred_single_free(cred_t *c) {
 }
 
 static jval_t *build_route_response(const policy_res_t *pres, const cred_t *cred, bool has_cred, bool refresh_sync, char *err, size_t err_n) {
+    if (!pres->has_selected && pres->acp_unsigned) {
+        jval_t *res = make_err("no signed-in " ACP_PROVIDER " account; run: auth-router login " ACP_PROVIDER " <name>");
+        j_obj_set(res, "reason", j_str("not_signed_in"));
+        j_obj_set(res, "provider", j_str(ACP_PROVIDER));
+        j_obj_set(res, "http_status", j_int(pres->http_status));
+        j_obj_set(res, "retry_ms", j_int(0));
+        j_obj_set(res, "retry", j_int(0));
+        return res;
+    }
     jval_t *res = make_ok();
     j_obj_set(res, "http_status", j_int(pres->http_status));
     j_obj_set(res, "retry_ms", j_int(pres->retry_ms));

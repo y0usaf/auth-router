@@ -37,6 +37,7 @@ typedef struct {
     int64_t retry_ms;
     int64_t retry_s;
     int64_t ready_cnt;
+    bool acp_unsigned;
 } policy_res_t;
 
 typedef struct {
