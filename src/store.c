@@ -50,7 +50,7 @@ void hold_list_free(hold_list_t *h) {
     memset(h, 0, sizeof(*h));
 }
 
-static void hold_list_push(hold_list_t *h, const char *id, const char *model, int64_t until, bool reset) {
+static void hold_list_push(hold_list_t *h, const char *id, const char *model, int64_t until, bool reset, bool disabled) {
     if (h->len == h->cap) {
         size_t ncap = h->cap ? h->cap * 2 : 8;
         h->items = realloc(h->items, ncap * sizeof(hold_t));
@@ -61,6 +61,7 @@ static void hold_list_push(hold_list_t *h, const char *id, const char *model, in
     h->items[h->len].model = xstrdup(model);
     h->items[h->len].until = until;
     h->items[h->len].reset = reset;
+    h->items[h->len].disabled = disabled;
     h->len++;
 }
 
@@ -600,7 +601,7 @@ bool auth_holds(hold_list_t *out, char *err, size_t err_n) {
             }
             int64_t u = 0;
             if (fc == 4 && str_to_i64(fields[2], &u)) {
-                hold_list_push(out, fields[0], fields[1], u, strcmp(fields[3], "reset") == 0);
+                hold_list_push(out, fields[0], fields[1], u, strcmp(fields[3], "reset") == 0, strcmp(fields[3], "disabled") == 0);
             }
         }
         if (!nl) break;
@@ -618,14 +619,14 @@ static bool write_holds(const hold_list_t *holds, char *err, size_t err_n) {
                   holds->items[i].id,
                   holds->items[i].model,
                   (long long)holds->items[i].until,
-                  holds->items[i].reset ? "reset" : "cool");
+                  holds->items[i].disabled ? "disabled" : holds->items[i].reset ? "reset" : "cool");
     }
     bool ok = state_write_text("/limits", sb.data, sb.len, err, err_n);
     sb_free(&sb);
     return ok;
 }
 
-static bool record_hold(const char *id, const char *model, int64_t now, int64_t until, bool has_reset, char *err, size_t err_n) {
+static bool record_hold(const char *id, const char *model, int64_t now, int64_t until, bool has_reset, bool disabled, char *err, size_t err_n) {
     char lock_path[1024];
     state_path("/logins.lock", lock_path, sizeof(lock_path));
     int fd = -1;
@@ -637,8 +638,8 @@ static bool record_hold(const char *id, const char *model, int64_t now, int64_t 
         bool keep_existing = false;
         for (size_t i = 0; i < cur.len; i++) {
             if (cur.items[i].until > now) {
-                hold_list_push(&active, cur.items[i].id, cur.items[i].model, cur.items[i].until, cur.items[i].reset);
-                if (!has_reset && strcmp(cur.items[i].id, id) == 0 && strcmp(cur.items[i].model, model) == 0 && cur.items[i].until > until) {
+                hold_list_push(&active, cur.items[i].id, cur.items[i].model, cur.items[i].until, cur.items[i].reset, cur.items[i].disabled);
+                if (!has_reset && (!disabled || cur.items[i].disabled) && strcmp(cur.items[i].id, id) == 0 && strcmp(cur.items[i].model, model) == 0 && cur.items[i].until > until) {
                     keep_existing = true;
                 }
             }
@@ -647,10 +648,10 @@ static bool record_hold(const char *id, const char *model, int64_t now, int64_t 
             ok = write_holds(&active, err, err_n);
         } else {
             hold_list_t next = {0};
-            hold_list_push(&next, id, model, until, has_reset);
+            hold_list_push(&next, id, model, until, has_reset, disabled);
             for (size_t i = 0; i < active.len; i++) {
                 if (!(strcmp(active.items[i].id, id) == 0 && strcmp(active.items[i].model, model) == 0)) {
-                    hold_list_push(&next, active.items[i].id, active.items[i].model, active.items[i].until, active.items[i].reset);
+                    hold_list_push(&next, active.items[i].id, active.items[i].model, active.items[i].until, active.items[i].reset, active.items[i].disabled);
                 }
             }
             ok = write_holds(&next, err, err_n);
@@ -681,9 +682,36 @@ bool auth_limit(const char *id, const char *model, int status, const kv_t *heade
     int64_t now = now_ms();
     int64_t until = now + cooldown_ms;
     bool has_reset = auth_reset(headers, hcnt, now, &until);
-    bool ok = record_hold(id, model ? model : "", now, until, has_reset, err, err_n);
+    bool ok = record_hold(id, model ? model : "", now, until, has_reset, false, err, err_n);
     if (ok) *limited_out = true;
     return ok;
+}
+
+bool auth_disable(const char *id, const char *model, int64_t cooldown_ms, char *err, size_t err_n) {
+    if (!id || !id[0] || strchr(id, '\t') || strchr(id, '\r') || strchr(id, '\n')) {
+        snprintf(err, err_n, "invalid credential id");
+        return false;
+    }
+    if (model && (strchr(model, '\t') || strchr(model, '\r') || strchr(model, '\n'))) {
+        snprintf(err, err_n, "a model id has no tab or newline");
+        return false;
+    }
+    if (cooldown_ms <= 0 || cooldown_ms > AUTH_MAX_COOLDOWN_MS) {
+        snprintf(err, err_n, "cooldown_ms out of range");
+        return false;
+    }
+    int64_t now = now_ms();
+    return record_hold(id, model ? model : "", now, now + cooldown_ms, false, true, err, err_n);
+}
+
+bool auth_disabled_hold(const hold_list_t *holds, const char *id, int64_t now, int64_t *until_out) {
+    int64_t best = 0;
+    for (size_t i = 0; holds && i < holds->len; i++) {
+        const hold_t *h = &holds->items[i];
+        if (h->disabled && h->id && strcmp(h->id, id) == 0 && h->until > now && h->until > best) best = h->until;
+    }
+    if (until_out) *until_out = best;
+    return best > now;
 }
 
 bool auth_oauth_disallowed(const char *id, int status, const char *body, int64_t cooldown_ms, bool *disallowed_out, char *err, size_t err_n) {
@@ -709,7 +737,7 @@ bool auth_oauth_disallowed(const char *id, int status, const char *body, int64_t
     j_free(root);
     if (!match) return true;
     int64_t now = now_ms();
-    bool ok = record_hold(id, "", now, now + cooldown_ms, false, err, err_n);
+    bool ok = record_hold(id, "", now, now + cooldown_ms, false, false, err, err_n);
     if (ok) *disallowed_out = true;
     return ok;
 }
@@ -815,7 +843,7 @@ bool auth_forget(const char *id, char *err, size_t err_n) {
         hold_list_t next = {0};
         for (size_t i = 0; i < cur.len; i++) {
             if (cur.items[i].until > now && strcmp(cur.items[i].id, id) != 0) {
-                hold_list_push(&next, cur.items[i].id, cur.items[i].model, cur.items[i].until, cur.items[i].reset);
+                hold_list_push(&next, cur.items[i].id, cur.items[i].model, cur.items[i].until, cur.items[i].reset, cur.items[i].disabled);
             }
         }
         ok = write_holds(&next, err, err_n);

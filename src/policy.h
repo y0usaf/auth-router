@@ -39,6 +39,8 @@ typedef struct {
     int64_t retry_s;
     int64_t ready_cnt;
     bool acp_unsigned;
+    bool disabled;
+    char held_id[128];
 } policy_res_t;
 
 typedef struct {

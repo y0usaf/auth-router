@@ -2553,6 +2553,90 @@ def test_oauth_disallowed_403(bin_path, tmp_dir):
     print("PASS oauth_not_allowed_for_organization 403 credential-wide skip vs unrelated 403 passthrough")
 
 
+def test_acp_order(bin_path, tmp_dir):
+    sdir = os.path.join(tmp_dir, "acp_order_state")
+    root = os.path.join(tmp_dir, "acp_order_root")
+    os.makedirs(sdir, mode=0o700, exist_ok=True)
+    with open(os.path.join(sdir, "auth.json"), "w") as f:
+        json.dump({n: {"type": "acp", "provider": "antigravity-acp"} for n in ("agy1", "agy2", "agy3")}, f)
+    with open(os.path.join(sdir, "order"), "w") as f:
+        f.write("agy1\nagy2\nagy3\n")
+    for n in ("agy1", "agy2", "agy3"):
+        acp_seed(root, n)
+    env = {"AUTH_ROUTER_STATE_DIR": sdir, "AUTH_ROUTER_ACP_DIR": root}
+    order = "antigravity-acp:agy2,antigravity-acp:agy1"
+
+    def tok(only=order, now=None):
+        args = ["--direct", "token", "antigravity-acp", "gemini-4-neon", "--json", "--only", only] + (["--now-ms", str(now)] if now else [])
+        return json.loads(run_cmd(bin_path, args, env=env, check=False).stdout)
+
+    def cool(name, dur, *extra):
+        return json.loads(run_cmd(bin_path, ["--direct", "cool", name, *extra[:1], dur, *extra[1:]], env=env).stdout)
+
+    first = tok()
+    assert first["login"] == "agy2" and first["is_fallback"] is False, first
+    assert tok("antigravity-acp:agy2,antigravity-acp:agy3")["login"] == "agy2"
+    cool("agy2", "60s", "gemini-4-neon", "--status", "429")
+    moved = tok()
+    assert moved["login"] == "agy1" and moved["acp_dir"] == os.path.join(root, "agy1") and moved["is_fallback"] is True, moved
+    later = int(time.time() * 1000) + 120000
+    back = tok(now=later)
+    assert back["login"] == "agy2", back
+    cool("agy1", "30s", "gemini-4-neon", "--status", "429")
+    both = tok()
+    assert both["login_id"] == "" and both["http_status"] == 429 and 0 < both["retry_ms"] <= 30000 and "reason" not in both, both
+    with open(os.path.join(sdir, "limits"), "w") as f:
+        f.write("")
+    off = cool("agy2", "24h", "", "--reason", "disabled")
+    assert off["disabled"] is True and off["id"] == "antigravity-acp:agy2", off
+    held = tok()
+    assert held["login_id"] == "" and held["http_status"] == 429 and held["reason"] == "disabled" and held["held_id"] == "antigravity-acp:agy2", held
+    assert 86000000 < held["retry_ms"] <= 86400000, held
+    assert tok("antigravity-acp:agy1")["login"] == "agy1"
+    status = json.loads(run_cmd(bin_path, ["--direct", "json", "status"], env=env).stdout)
+    assert [h["reason"] for h in status["holds"] if h["id"] == "antigravity-acp:agy2"] == ["disabled"], status["holds"]
+    plain = cool("agy2", "10m", "gemini-4-neon", "--status", "429")
+    assert plain["limited"] is True, plain
+    assert tok()["reason"] == "disabled"
+    with open(os.path.join(sdir, "limits"), "w") as f:
+        f.write("")
+    cool("agy2", "60s", "gemini-4-neon", "--status", "429")
+    cool("agy1", "24h", "", "--reason", "disabled")
+    last = tok()
+    assert last["reason"] == "disabled" and last["held_id"] == "antigravity-acp:agy1", last
+    with open(os.path.join(sdir, "limits"), "w") as f:
+        f.write("")
+    acp_seed(root, "agy2", signed=False)
+    unsigned = run_cmd(bin_path, ["--direct", "token", "antigravity-acp", "gemini-4-neon", "--json", "--only", order], env=env, check=False)
+    assert unsigned.returncode == 1 and "no signed-in antigravity-acp account" in unsigned.stderr and "agy1" not in unsigned.stdout, unsigned
+    acp_seed(root, "agy2")
+    bad = run_cmd(bin_path, ["--direct", "route", "antigravity-acp:gemini-4-neon", "anthropic:claude-opus-5-5", "--only", order, "--json"], env=env, check=False)
+    assert bad.returncode != 0 and "ordered only list is for token" in (bad.stdout + bad.stderr), bad
+    sock = os.path.join(tmp_dir, "acp_order.sock")
+    proc = subprocess.Popen(
+        [bin_path, "daemon", "--socket", sock, "--state-dir", sdir, "--no-bg-refresh"],
+        env=dict(env, PATH=os.environ.get("PATH", "/usr/bin:/bin")), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        wait_for_daemon(bin_path, sock, env)
+        ipc = lambda o: unix_rpc_raw(sock, json.dumps(dict(o, v=1)))
+        ask = {"op": "token", "provider": "antigravity-acp", "model": "gemini-4-neon", "only": order}
+        assert ipc(ask)["login"] == "agy2"
+        assert ipc({"op": "cool", "id": "antigravity-acp:agy2", "model": "gemini-4-neon", "duration": "90s", "status": 429})["limited"] is True
+        assert ipc(ask)["login"] == "agy1"
+        assert ipc({"op": "cool", "id": "antigravity-acp:agy2", "model": "", "duration": "24h", "reason": "disabled"})["disabled"] is True
+        h = ipc(ask)
+        assert h["login_id"] == "" and h["reason"] == "disabled" and h["held_id"] == "antigravity-acp:agy2", h
+        nodur = ipc({"op": "cool", "id": "antigravity-acp:agy1", "model": "", "reason": "disabled"})
+        assert nodur["ok"] is False, nodur
+        odd = ipc({"op": "cool", "id": "antigravity-acp:agy1", "model": "", "duration": "1h", "reason": "banned"})
+        assert odd["ok"] is False, odd
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+    print("PASS antigravity-acp ordered --only: agy2 then agy1 on a usage-limit cooldown only, back to agy2 when it clears, both limited held, a disabled account stops the walk")
+
+
 def main():
     bin_path = sys.argv[1]
     closure_size_file = sys.argv[2] if len(sys.argv) > 2 else None
@@ -2569,6 +2653,7 @@ def main():
         test_acp_dir_resolution(bin_path, tmp)
         test_acp_multi_instance(bin_path, tmp)
         test_acp_only(bin_path, tmp)
+        test_acp_order(bin_path, tmp)
         test_acp_native_login(bin_path, tmp)
         test_daemon_rss_ceiling(bin_path, tmp)
         test_cross_provider_routing_and_chunking(bin_path, tmp)

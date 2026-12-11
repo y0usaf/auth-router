@@ -24,6 +24,8 @@ Each `antigravity-acp` account is its own native `agy acp --gemini-dir <dir>` in
 
 `--only <provider>:<name>` (`only` on the wire) limits that provider's candidates on `token` and `route` to one credential, so an account that is cooling down is never swapped for another account of the same provider; credentials of other providers in a `route` chain stay as they are.
 
+On `token`, `--only` may name an ordered list, `antigravity-acp:agy2,antigravity-acp:agy1`: the first credential that can serve wins, and the walk moves to the next one only while the earlier one is held by an ordinary usage-limit cooldown. A credential held as disabled (`cool <id> [model] <duration> --reason disabled`, `"reason": "disabled"` on the wire, for an account the provider has shut off) stops the walk: the reply is held with `"reason": "disabled"` and `held_id`, so callers go to another provider instead of another account. A credential that is not signed in also stops the walk.
+
 ## Build and check
 
 ```sh

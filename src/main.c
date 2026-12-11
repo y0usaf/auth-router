@@ -31,8 +31,8 @@ static const char *USAGE =
     "  order <name...>\n"
     "  top <name>\n"
     "  rotate [provider]\n"
-    "  cool <id> [model] <duration|ms> [--status N]\n"
-    "  token <provider> [model] [--prefer ID] [--top ID] [--rotate-from ID] [--only ID] [--now-ms MS] [--json]\n"
+    "  cool <id> [model] <duration|ms> [--status N] [--reason disabled]\n"
+    "  token <provider> [model] [--prefer ID] [--top ID] [--rotate-from ID] [--only ID[,ID...]] [--now-ms MS] [--json]\n"
     "  route <provider:model ...> [--exclude-provider P] [--prefer ID] [--top ID] [--rotate-from ID] [--only ID] [--now-ms MS] [--json]\n"
     "  quota [--json]          (also installed as atop: live quota table)\n"
     "  login [provider] [name]\n"
@@ -585,15 +585,18 @@ int main(int argc, char **argv) {
         const char *pos[4];
         int pos_c = 0;
         int64_t status = 429;
+        const char *reason = "";
         for (int i = 0; i < rest_c; i++) {
             if (strcmp(rest_v[i], "--status") == 0 && i + 1 < rest_c) {
                 str_to_i64(rest_v[++i], &status);
+            } else if (strcmp(rest_v[i], "--reason") == 0 && i + 1 < rest_c) {
+                reason = rest_v[++i];
             } else if (pos_c < 4) {
                 pos[pos_c++] = rest_v[i];
             }
         }
         if (pos_c < 2 || pos_c > 3) {
-            fail("usage: auth-router cool <id> [model] <duration|ms> [--status N]");
+            fail("usage: auth-router cool <id> [model] <duration|ms> [--status N] [--reason disabled]");
             return 1;
         }
         const char *id = pos[0];
@@ -607,6 +610,7 @@ int main(int argc, char **argv) {
         j_obj_set(req, "model", j_str(model));
         j_obj_set(req, "duration", j_str(dur));
         j_obj_set(req, "status", j_int(status));
+        if (reason[0]) j_obj_set(req, "reason", j_str(reason));
         jval_t *resp = NULL;
         bool ok = call_router(req, sock_path, force_direct, &resp, err, sizeof(err));
         j_free(req);

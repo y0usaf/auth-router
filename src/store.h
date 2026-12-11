@@ -29,6 +29,7 @@ typedef struct {
     char *model;
     int64_t until;
     bool reset;
+    bool disabled;
 } hold_t;
 
 typedef struct {
@@ -112,6 +113,8 @@ bool auth_models(unavail_list_t *out, char *err, size_t err_n);
 bool auth_unavailable(const char *id, const char *model, const unavail_list_t *rows);
 bool auth_model_update(const char *id, const char *model, bool missing, char *err, size_t err_n);
 bool auth_model_missing(const char *id, const char *model, int status, const char *body, bool *missing_out, char *err, size_t err_n);
+bool auth_disable(const char *id, const char *model, int64_t cooldown_ms, char *err, size_t err_n);
+bool auth_disabled_hold(const hold_list_t *holds, const char *id, int64_t now, int64_t *until_out);
 bool auth_oauth_disallowed(const char *id, int status, const char *body, int64_t cooldown_ms, bool *disallowed_out, char *err, size_t err_n);
 bool auth_forget(const char *id, char *err, size_t err_n);
 

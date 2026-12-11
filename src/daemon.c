@@ -369,6 +369,7 @@ static jval_t *build_status_or_list(bool include_holds, char *err, size_t err_n)
             j_obj_set(ho, "model", j_str(holds.items[i].model));
             j_obj_set(ho, "until", j_int(holds.items[i].until));
             j_obj_set(ho, "remaining_ms", j_int(holds.items[i].until - now));
+            j_obj_set(ho, "reason", j_str(holds.items[i].disabled ? "disabled" : "limit"));
             j_arr_push(harr, ho);
         }
         j_obj_set(res, "holds", harr);
@@ -505,7 +506,54 @@ static bool eval_route_plan(const jval_t *req,
     rr.holds = &holds;
     rr.unavail = &unavail;
 
-    bool ok = policy_route(&rr, pres_out, err, err_n);
+    bool ok;
+    if (strchr(rr.only_id, ',')) {
+        char order[1024];
+        if (strcmp(j_str_at(req, "op"), "token") != 0) {
+            snprintf(err, err_n, "an ordered only list is for token, not route");
+            ok = false;
+        } else if (strlen(rr.only_id) >= sizeof(order)) {
+            snprintf(err, err_n, "only list too long");
+            ok = false;
+        } else {
+            snprintf(order, sizeof(order), "%s", rr.only_id);
+            ok = true;
+            bool any_held = false;
+            policy_res_t held;
+            memset(&held, 0, sizeof(held));
+            int rank = 0;
+            char *save = NULL;
+            for (char *id = strtok_r(order, ",", &save); id && ok; id = strtok_r(NULL, ",", &save), rank++) {
+                rr.only_id = id;
+                ok = policy_route(&rr, pres_out, err, err_n);
+                if (!ok || pres_out->has_selected) {
+                    if (ok && rank > 0) pres_out->is_fallback = true;
+                    any_held = false;
+                    break;
+                }
+                int64_t until = 0;
+                if (auth_disabled_hold(&holds, id, now, &until)) {
+                    pres_out->disabled = true;
+                    pres_out->http_status = 429;
+                    pres_out->retry_ms = until - now;
+                    pres_out->retry_s = (pres_out->retry_ms + 999) / 1000;
+                    pres_out->acp_unsigned = false;
+                    snprintf(pres_out->held_id, sizeof(pres_out->held_id), "%s", id);
+                    any_held = false;
+                    break;
+                }
+                if (pres_out->http_status != 429) {
+                    any_held = false;
+                    break;
+                }
+                if (!any_held || pres_out->retry_ms < held.retry_ms) held = *pres_out;
+                any_held = true;
+            }
+            if (ok && any_held) *pres_out = held;
+        }
+    } else {
+        ok = policy_route(&rr, pres_out, err, err_n);
+    }
     if (ok && pres_out->has_selected) {
         for (size_t i = 0; i < ordered_creds.len; i++) {
             if (strcmp(ordered_creds.items[i].name, pres_out->selected_id) == 0 &&
@@ -570,6 +618,10 @@ static jval_t *build_route_response(const policy_res_t *pres, const cred_t *cred
         j_obj_set(res, "error", j_str("no login can serve the call"));
         j_obj_set(res, "retry", j_int(pres->retry_s));
         j_obj_set(res, "status", j_int(pres->http_status));
+        if (pres->disabled) {
+            j_obj_set(res, "reason", j_str("disabled"));
+            j_obj_set(res, "held_id", j_str(pres->held_id));
+        }
     }
     return res;
 }
@@ -742,6 +794,20 @@ static jval_t *exec_non_route_op(const jval_t *req, int64_t started_ms, bool bg_
             has_custom_cooldown = true;
         } else if (j_int_at(req, "cooldown_ms", &cooldown_ms)) {
             has_custom_cooldown = true;
+        }
+
+        const char *reason = j_str_at(req, "reason");
+        if (reason[0]) {
+            if (strcmp(reason, "disabled") != 0) return make_err("cool reason must be disabled");
+            if (!has_custom_cooldown) return make_err("a disabled hold needs a duration");
+            if (!auth_disable(resolved_id, model, cooldown_ms, err, sizeof(err))) return make_err(err);
+            jval_t *r = make_ok();
+            j_obj_set(r, "id", j_str(resolved_id));
+            j_obj_set(r, "model", j_str(model));
+            j_obj_set(r, "disabled", j_bool(true));
+            j_obj_set(r, "retry", j_bool(false));
+            j_obj_set(r, "cooldown_ms", j_int(cooldown_ms));
+            return r;
         }
 
         kv_t hdrs[128];
