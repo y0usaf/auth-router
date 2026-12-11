@@ -88,6 +88,10 @@ bool policy_route(const route_req_t *req, policy_res_t *out, char *err, size_t e
             if (!c->name || !c->provider || !c->id || !c->kind) continue;
             if (strcmp(c->provider, rc->provider) != 0) continue;
             if (!c->ready) continue;
+            if (req->only_id && req->only_id[0]) {
+                size_t pl = strlen(c->provider);
+                if (strncmp(req->only_id, c->provider, pl) == 0 && req->only_id[pl] == ':' && strcmp(c->id, req->only_id) != 0) continue;
+            }
             if (strcmp(c->kind, "acp") == 0) acp_signed_seen = true;
 
             bool unavail = is_model_unavail(req->unavail, c->id, rc->model);

@@ -32,8 +32,8 @@ static const char *USAGE =
     "  top <name>\n"
     "  rotate [provider]\n"
     "  cool <id> [model] <duration|ms> [--status N]\n"
-    "  token <provider> [model] [--prefer ID] [--top ID] [--rotate-from ID] [--now-ms MS] [--json]\n"
-    "  route <provider:model ...> [--exclude-provider P] [--prefer ID] [--top ID] [--rotate-from ID] [--now-ms MS] [--json]\n"
+    "  token <provider> [model] [--prefer ID] [--top ID] [--rotate-from ID] [--only ID] [--now-ms MS] [--json]\n"
+    "  route <provider:model ...> [--exclude-provider P] [--prefer ID] [--top ID] [--rotate-from ID] [--only ID] [--now-ms MS] [--json]\n"
     "  quota [--json]          (also installed as atop: live quota table)\n"
     "  login [provider] [name]\n"
     "  keys | key <provider> [name] [key] | logout <name> | unkey <name> | acp-confirm <name> <email>\n"
@@ -626,12 +626,14 @@ int main(int argc, char **argv) {
         const char *prefer = "";
         const char *top = "";
         const char *rot = "";
+        const char *only = "";
         int64_t now_override = 0;
         bool want_json = false;
         for (int i = 0; i < rest_c; i++) {
             if (strcmp(rest_v[i], "--prefer") == 0 && i + 1 < rest_c) prefer = rest_v[++i];
             else if (strcmp(rest_v[i], "--top") == 0 && i + 1 < rest_c) top = rest_v[++i];
             else if (strcmp(rest_v[i], "--rotate-from") == 0 && i + 1 < rest_c) rot = rest_v[++i];
+            else if (strcmp(rest_v[i], "--only") == 0 && i + 1 < rest_c) only = rest_v[++i];
             else if (strcmp(rest_v[i], "--now-ms") == 0 && i + 1 < rest_c) str_to_i64(rest_v[++i], &now_override);
             else if (strcmp(rest_v[i], "--json") == 0) want_json = true;
             else if (!prov) prov = rest_v[i];
@@ -649,6 +651,7 @@ int main(int argc, char **argv) {
         if (prefer[0]) j_obj_set(req, "prefer", j_str(prefer));
         if (top[0]) j_obj_set(req, "top", j_str(top));
         if (rot[0]) j_obj_set(req, "rotate_from", j_str(rot));
+        if (only[0]) j_obj_set(req, "only", j_str(only));
         if (now_override > 0) j_obj_set(req, "now_ms", j_int(now_override));
 
         jval_t *resp = NULL;
@@ -683,6 +686,7 @@ int main(int argc, char **argv) {
         const char *prefer = "";
         const char *top = "";
         const char *rot = "";
+        const char *only = "";
         int64_t now_override = 0;
         bool want_json = false;
         int64_t rank = 0;
@@ -692,6 +696,7 @@ int main(int argc, char **argv) {
             else if (strcmp(rest_v[i], "--prefer") == 0 && i + 1 < rest_c) prefer = rest_v[++i];
             else if (strcmp(rest_v[i], "--top") == 0 && i + 1 < rest_c) top = rest_v[++i];
             else if (strcmp(rest_v[i], "--rotate-from") == 0 && i + 1 < rest_c) rot = rest_v[++i];
+            else if (strcmp(rest_v[i], "--only") == 0 && i + 1 < rest_c) only = rest_v[++i];
             else if (strcmp(rest_v[i], "--now-ms") == 0 && i + 1 < rest_c) str_to_i64(rest_v[++i], &now_override);
             else if (strcmp(rest_v[i], "--json") == 0) want_json = true;
             else {
@@ -722,6 +727,7 @@ int main(int argc, char **argv) {
         if (prefer[0]) j_obj_set(req, "prefer", j_str(prefer));
         if (top[0]) j_obj_set(req, "top", j_str(top));
         if (rot[0]) j_obj_set(req, "rotate_from", j_str(rot));
+        if (only[0]) j_obj_set(req, "only", j_str(only));
         if (now_override > 0) j_obj_set(req, "now_ms", j_int(now_override));
 
         jval_t *resp = NULL;

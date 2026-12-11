@@ -500,6 +500,7 @@ static bool eval_route_plan(const jval_t *req,
     rr.prefer_id = j_str_at(req, "prefer");
     rr.top_id = j_str_at(req, "top");
     rr.rotate_from_id = j_str_at(req, "rotate_from");
+    rr.only_id = j_str_at(req, "only");
     rr.pool = &ordered_creds;
     rr.holds = &holds;
     rr.unavail = &unavail;

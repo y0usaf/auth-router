@@ -821,6 +821,44 @@ def test_acp_multi_instance(bin_path, tmp_dir):
     print("PASS antigravity-acp multi-instance select/rotate/cool/held/not-signed-in")
 
 
+def test_acp_only(bin_path, tmp_dir):
+    sdir = os.path.join(tmp_dir, "acp_only_state")
+    root = os.path.join(tmp_dir, "acp_only_root")
+    os.makedirs(sdir, mode=0o700, exist_ok=True)
+    with open(os.path.join(sdir, "auth.json"), "w") as f:
+        json.dump({n: {"type": "acp", "provider": "antigravity-acp"} for n in ("agy1", "agy2")}, f)
+    acp_seed(root, "agy1")
+    acp_seed(root, "agy2")
+    env = {"AUTH_ROUTER_STATE_DIR": sdir, "AUTH_ROUTER_ACP_DIR": root}
+    run_cmd(bin_path, ["--direct", "add", "anthropic", "ant1", "sk-ant-1"], env=env)
+
+    def tok(only):
+        p = run_cmd(bin_path, ["--direct", "token", "antigravity-acp", "gemini-4-neon", "--json"] + (["--only", only] if only else []), env=env, check=False)
+        return json.loads(p.stdout)
+
+    assert tok("")["login"] == "agy1"
+    assert tok("antigravity-acp:agy2")["login"] == "agy2"
+    run_cmd(bin_path, ["--direct", "cool", "agy2", "gemini-4-neon", "10m", "--status", "429"], env=env)
+    held = tok("antigravity-acp:agy2")
+    assert held["http_status"] == 429 and held["login_id"] == "" and 0 < held["retry_ms"] <= 600000, held
+    chain = ["antigravity-acp:gemini-4-neon", "anthropic:claude-opus-5-5"]
+    fb = json.loads(run_cmd(bin_path, ["--direct", "route"] + chain + ["--only", "antigravity-acp:agy2", "--json"], env=env).stdout)
+    assert fb["provider"] == "anthropic" and fb["model"] == "claude-opus-5-5" and fb["is_fallback"] is True, fb
+    sock = os.path.join(tmp_dir, "acp_only.sock")
+    proc = subprocess.Popen(
+        [bin_path, "daemon", "--socket", sock, "--state-dir", sdir, "--no-bg-refresh"],
+        env=dict(env, PATH=os.environ.get("PATH", "/usr/bin:/bin")), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        wait_for_daemon(bin_path, sock, env)
+        h = unix_rpc_raw(sock, json.dumps({"v": 1, "op": "token", "provider": "antigravity-acp", "model": "gemini-4-neon", "only": "antigravity-acp:agy2"}))
+        assert h["http_status"] == 429 and h["login_id"] == "", h
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+    print("PASS antigravity-acp --only: one account, held instead of rotated, route falls back to Opus")
+
+
 def test_acp_native_login(bin_path, tmp_dir):
     base = os.path.join(tmp_dir, "acp_login")
     sdir = os.path.join(base, "state")
@@ -2530,6 +2568,7 @@ def main():
         test_unfinished_and_acp_filtering(bin_path, tmp)
         test_acp_dir_resolution(bin_path, tmp)
         test_acp_multi_instance(bin_path, tmp)
+        test_acp_only(bin_path, tmp)
         test_acp_native_login(bin_path, tmp)
         test_daemon_rss_ceiling(bin_path, tmp)
         test_cross_provider_routing_and_chunking(bin_path, tmp)

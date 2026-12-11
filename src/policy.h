@@ -20,6 +20,7 @@ typedef struct {
     const char *prefer_id;
     const char *top_id;
     const char *rotate_from_id;
+    const char *only_id;
     const cred_list_t *pool;
     const hold_list_t *holds;
     const unavail_list_t *unavail;
