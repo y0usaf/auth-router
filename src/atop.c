@@ -232,13 +232,13 @@ static void fmt_age(int64_t ms, char *out, size_t n) {
     else snprintf(out, n, "%lldh%02lldm old", m / 60, m % 60);
 }
 
-static jval_t *fetch(const char *sock_path, bool force_direct, char *err, size_t err_n) {
+static jval_t *request(const char *sock_path, bool force_direct, const char *op, int64_t timeout, char *err, size_t err_n) {
     jval_t *req = j_obj();
     j_obj_set(req, "v", j_int(AUTH_ROUTER_WIRE_VERSION));
-    j_obj_set(req, "op", j_str("quota"));
+    j_obj_set(req, "op", j_str(op));
     jval_t *resp = NULL;
     if (!force_direct) {
-        daemon_rpc_status_t st = daemon_rpc(sock_path, req, ATOP_RPC_MS, &resp, err, err_n);
+        daemon_rpc_status_t st = daemon_rpc(sock_path, req, timeout, &resp, err, err_n);
         if (st == DAEMON_RPC_OK) {
             j_free(req);
             return resp;
@@ -250,8 +250,32 @@ static jval_t *fetch(const char *sock_path, bool force_direct, char *err, size_t
     }
     resp = router_exec_direct(req, false);
     j_free(req);
-    if (!resp) snprintf(err, err_n, "direct quota collection failed");
+    if (!resp) snprintf(err, err_n, "direct %s request failed", op);
     return resp;
+}
+
+static jval_t *fetch(const char *sock_path, bool force_direct, char *err, size_t err_n) {
+    jval_t *resp = request(sock_path, force_direct, "quota", ATOP_RPC_MS, err, err_n);
+    const jval_t *ok = j_obj_get(resp, "ok");
+    if (!ok || ok->type != J_BOOL || !ok->b) return resp;
+    char status_err[256] = "";
+    jval_t *status = request(sock_path, force_direct, "status", 1000, status_err, sizeof(status_err));
+    const jval_t *holds = j_obj_get(status, "holds");
+    if (holds && holds->type == J_ARR) j_obj_set(resp, "holds", j_clone(holds));
+    j_free(status);
+    return resp;
+}
+
+static const char *hold_detail(const jval_t *hold, const jval_t *account, int64_t now,
+                               char *model, size_t model_n, char *left, size_t left_n) {
+    const char *id = j_str_at(hold, "id");
+    int64_t until = 0;
+    if (!id[0] || strcmp(id, j_str_at(account, "id")) != 0 ||
+        !j_int_at(hold, "until", &until) || until <= now) return NULL;
+    const char *name = j_str_at(hold, "model");
+    clean_copy(model, model_n, name[0] ? name : "all models");
+    fmt_left(until - now, left, left_n);
+    return strcmp(j_str_at(hold, "reason"), "disabled") == 0 ? "disabled" : "cooldown";
 }
 
 static const char POOL_PREFER[] = "gemini-4-neon";
@@ -371,6 +395,7 @@ static size_t account_lines(const jval_t *a, line_t *lines, size_t n, size_t max
 static size_t build_lines(const jval_t *resp, line_t *lines, size_t max, int64_t now) {
     size_t n = 0;
     const jval_t *accs = j_obj_get(resp, "accounts");
+    const jval_t *holds = j_obj_get(resp, "holds");
     for (size_t p = 0; accs && accs->type == J_ARR && p < accs->arr_len && n < max; p++) {
         if (!first_of_provider(accs, p)) continue;
         for (size_t i = p; i < accs->arr_len && n < max; i++) {
@@ -378,6 +403,16 @@ static size_t build_lines(const jval_t *resp, line_t *lines, size_t max, int64_t
             if (!same_provider(accs->arr[p], a)) continue;
             size_t first = n;
             n = account_lines(a, lines, n, max, now);
+            for (size_t h = 0; holds && holds->type == J_ARR && h < holds->arr_len && n < max; h++) {
+                char model[48], left[48];
+                const char *reason = hold_detail(holds->arr[h], a, now, model, sizeof(model), left, sizeof(left));
+                if (!reason) continue;
+                line_t *l = &lines[n++];
+                memset(l, 0, sizeof(*l));
+                snprintf(l->win, sizeof(l->win), "%s", model);
+                snprintf(l->resets, sizeof(l->resets), "%s", left);
+                snprintf(l->note, sizeof(l->note), "%s", reason);
+            }
             if (n == first) continue;
             if (i == p) clean_copy(lines[first].prov, sizeof(lines[first].prov), j_str_at(a, "provider"));
             clean_copy(lines[first].acct, sizeof(lines[first].acct), j_str_at(a, "name"));
@@ -865,6 +900,15 @@ static void build_model(const jval_t *resp, int64_t now, bool expanded) {
             int r0 = g_nrows;
             char info[112] = "";
             account_rows(b, a, now, expanded, grouped, info, sizeof(info));
+            const jval_t *holds = j_obj_get(resp, "holds");
+            for (size_t h = 0; holds && holds->type == J_ARR && h < holds->arr_len; h++) {
+                char model[64], left[40];
+                const char *reason = hold_detail(holds->arr[h], a, now, model, sizeof(model), left, sizeof(left));
+                if (!reason) continue;
+                row_t *r = row_new(R_TEXT);
+                if (!r) break;
+                snprintf(r->text, sizeof(r->text), "%s · %s %s", model, reason, left);
+            }
             if (!grouped) {
                 snprintf(b->info, sizeof(b->info), "%s", info);
                 continue;

@@ -2231,7 +2231,7 @@ def atop_seed_history(path):
             f.write(f"{i}\t{l}\t{last}\t{','.join(map(str, v))}\n")
 
 
-def start_fake_quota_daemon(sock_path, payload):
+def start_fake_quota_daemon(sock_path, payload, holds=None):
     state = {"quota": 0}
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(sock_path)
@@ -2258,6 +2258,8 @@ def start_fake_quota_daemon(sock_path, payload):
                 if req.get("op") == "quota":
                     state["quota"] += 1
                     c.sendall(body)
+                elif req.get("op") == "status" and holds is not None:
+                    c.sendall((json.dumps({"v": 1, "ok": True, "holds": holds}) + "\n").encode())
                 else:
                     c.sendall(b'{"v":1,"ok":false,"error":"unsupported"}\n')
 
@@ -2488,6 +2490,28 @@ def test_atop_tty(bin_path, tmp_dir):
                     assert len(l) == 80 and l[79] == "\u2502", f"box border shifted: {l!r}"
         finally:
             esrv.close()
+
+        hold_sock = os.path.join(tmp_dir, "atop-holds.sock")
+        holds = [
+            {"id": "antigravity-acp:work", "model": "gemini-4-neon", "until": ATOP_NOW + 5400000, "reason": "limit"},
+            {"id": "anthropic:personal", "model": "", "until": ATOP_NOW + 1800000, "reason": "disabled"},
+            {"id": "antigravity-acp:work", "model": "expired-hold", "until": ATOP_NOW, "reason": "limit"},
+        ]
+        hsrv, _ = start_fake_quota_daemon(hold_sock, payload, holds)
+        try:
+            hargs = ["--socket", hold_sock, "--now-ms", str(ATOP_NOW)]
+            table = run_cmd(atop, hargs, env=env).stdout
+            assert any(l.split() == ["gemini-4-neon", "1h30m", "cooldown"] for l in table.splitlines()), table
+            assert any(l.split() == ["all", "models", "30m", "disabled"] for l in table.splitlines()), table
+            assert "expired-hold" not in table, table
+            assert json.loads(run_cmd(atop, [*hargs, "--json"], env=env).stdout)["holds"] == holds
+            with_holds = AtopPty(atop, hargs, env, 140, 40)
+            assert with_holds.pump(lambda s: "gemini-4-neon · cooldown 1h30m" in s.text()), with_holds.scr.text()
+            assert "all models · disabled 30m" in with_holds.scr.text() and "expired-hold" not in with_holds.scr.text()
+            os.write(with_holds.master, b"q")
+            with_holds.finish()
+        finally:
+            hsrv.close()
         print("PASS atop tty: 80x24 + 200x50 snapshots, SIGWINCH, keys, history, NO_COLOR, terminal restore, hostile text")
     finally:
         srv.close()
