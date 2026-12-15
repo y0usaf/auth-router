@@ -185,6 +185,29 @@ static bool resp_check_ok(const jval_t *resp, char *err, size_t err_n) {
     return true;
 }
 
+static jval_t *new_req(const char *op) {
+    jval_t *req = j_obj();
+    j_obj_set(req, "v", j_int(AUTH_ROUTER_WIRE_VERSION));
+    j_obj_set(req, "op", j_str(op));
+    return req;
+}
+
+static jval_t *router_call_ok(jval_t *req,
+                              const char *sock_path,
+                              bool force_direct,
+                              char *err,
+                              size_t err_n) {
+    jval_t *resp = NULL;
+    bool ok = call_router(req, sock_path, force_direct, &resp, err, err_n);
+    j_free(req);
+    if (ok) ok = resp_check_ok(resp, err, err_n);
+    if (!ok) {
+        j_free(resp);
+        return NULL;
+    }
+    return resp;
+}
+
 static void print_json(const jval_t *v) {
     char *s = j_show(v);
     if (s) {
@@ -434,18 +457,9 @@ int main(int argc, char **argv) {
         for (int i = 0; i < rest_c; i++) {
             if (strcmp(rest_v[i], "--json") == 0) want_json = true;
         }
-        jval_t *req = j_obj();
-        j_obj_set(req, "v", j_int(AUTH_ROUTER_WIRE_VERSION));
-        j_obj_set(req, "op", j_str(strcmp(cmd, "status") == 0 ? "status" : "list"));
-        jval_t *resp = NULL;
-        if (!call_router(req, sock_path, force_direct, &resp, err, sizeof(err))) {
-            j_free(req);
-            fail(err);
-            return 1;
-        }
-        j_free(req);
-        if (!resp_check_ok(resp, err, sizeof(err))) {
-            j_free(resp);
+        jval_t *req = new_req(strcmp(cmd, "status") == 0 ? "status" : "list");
+        jval_t *resp = router_call_ok(req, sock_path, force_direct, err, sizeof(err));
+        if (!resp) {
             fail(err);
             return 1;
         }
@@ -493,17 +507,12 @@ int main(int argc, char **argv) {
         const char *prov = rest_v[0];
         const char *name = (rest_c == 3) ? rest_v[1] : rest_v[0];
         const char *key = (rest_c == 3) ? rest_v[2] : rest_v[1];
-        jval_t *req = j_obj();
-        j_obj_set(req, "v", j_int(AUTH_ROUTER_WIRE_VERSION));
-        j_obj_set(req, "op", j_str("add"));
+        jval_t *req = new_req("add");
         j_obj_set(req, "provider", j_str(prov));
         j_obj_set(req, "name", j_str(name));
         j_obj_set(req, "key", j_str(key));
-        jval_t *resp = NULL;
-        bool ok = call_router(req, sock_path, force_direct, &resp, err, sizeof(err));
-        j_free(req);
-        if (!ok || !resp_check_ok(resp, err, sizeof(err))) {
-            j_free(resp);
+        jval_t *resp = router_call_ok(req, sock_path, force_direct, err, sizeof(err));
+        if (!resp) {
             fail(err);
             return 1;
         }
@@ -517,15 +526,10 @@ int main(int argc, char **argv) {
             fail("usage: auth-router remove <name>");
             return 1;
         }
-        jval_t *req = j_obj();
-        j_obj_set(req, "v", j_int(AUTH_ROUTER_WIRE_VERSION));
-        j_obj_set(req, "op", j_str("remove"));
+        jval_t *req = new_req("remove");
         j_obj_set(req, "name", j_str(rest_v[0]));
-        jval_t *resp = NULL;
-        bool ok = call_router(req, sock_path, force_direct, &resp, err, sizeof(err));
-        j_free(req);
-        if (!ok || !resp_check_ok(resp, err, sizeof(err))) {
-            j_free(resp);
+        jval_t *resp = router_call_ok(req, sock_path, force_direct, err, sizeof(err));
+        if (!resp) {
             fail(err);
             return 1;
         }
@@ -539,22 +543,16 @@ int main(int argc, char **argv) {
             fail("order/top requires at least one name");
             return 1;
         }
-        jval_t *req = j_obj();
-        j_obj_set(req, "v", j_int(AUTH_ROUTER_WIRE_VERSION));
+        jval_t *req = new_req(strcmp(cmd, "top") == 0 ? "top" : "order");
         if (strcmp(cmd, "top") == 0) {
-            j_obj_set(req, "op", j_str("top"));
             j_obj_set(req, "name", j_str(rest_v[0]));
         } else {
-            j_obj_set(req, "op", j_str("order"));
             jval_t *arr = j_arr();
             for (int i = 0; i < rest_c; i++) j_arr_push(arr, j_str(rest_v[i]));
             j_obj_set(req, "names", arr);
         }
-        jval_t *resp = NULL;
-        bool ok = call_router(req, sock_path, force_direct, &resp, err, sizeof(err));
-        j_free(req);
-        if (!ok || !resp_check_ok(resp, err, sizeof(err))) {
-            j_free(resp);
+        jval_t *resp = router_call_ok(req, sock_path, force_direct, err, sizeof(err));
+        if (!resp) {
             fail(err);
             return 1;
         }
@@ -563,15 +561,10 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(cmd, "rotate") == 0) {
-        jval_t *req = j_obj();
-        j_obj_set(req, "v", j_int(AUTH_ROUTER_WIRE_VERSION));
-        j_obj_set(req, "op", j_str("rotate"));
+        jval_t *req = new_req("rotate");
         if (rest_c >= 1) j_obj_set(req, "provider", j_str(rest_v[0]));
-        jval_t *resp = NULL;
-        bool ok = call_router(req, sock_path, force_direct, &resp, err, sizeof(err));
-        j_free(req);
-        if (!ok || !resp_check_ok(resp, err, sizeof(err))) {
-            j_free(resp);
+        jval_t *resp = router_call_ok(req, sock_path, force_direct, err, sizeof(err));
+        if (!resp) {
             fail(err);
             return 1;
         }
@@ -603,19 +596,14 @@ int main(int argc, char **argv) {
         const char *model = (pos_c == 3) ? pos[1] : "";
         const char *dur = (pos_c == 3) ? pos[2] : pos[1];
 
-        jval_t *req = j_obj();
-        j_obj_set(req, "v", j_int(AUTH_ROUTER_WIRE_VERSION));
-        j_obj_set(req, "op", j_str("cool"));
+        jval_t *req = new_req("cool");
         j_obj_set(req, "id", j_str(id));
         j_obj_set(req, "model", j_str(model));
         j_obj_set(req, "duration", j_str(dur));
         j_obj_set(req, "status", j_int(status));
         if (reason[0]) j_obj_set(req, "reason", j_str(reason));
-        jval_t *resp = NULL;
-        bool ok = call_router(req, sock_path, force_direct, &resp, err, sizeof(err));
-        j_free(req);
-        if (!ok || !resp_check_ok(resp, err, sizeof(err))) {
-            j_free(resp);
+        jval_t *resp = router_call_ok(req, sock_path, force_direct, err, sizeof(err));
+        if (!resp) {
             fail(err);
             return 1;
         }
@@ -647,9 +635,7 @@ int main(int argc, char **argv) {
             fail("usage: auth-router token <provider> [model]");
             return 1;
         }
-        jval_t *req = j_obj();
-        j_obj_set(req, "v", j_int(AUTH_ROUTER_WIRE_VERSION));
-        j_obj_set(req, "op", j_str("token"));
+        jval_t *req = new_req("token");
         j_obj_set(req, "provider", j_str(prov));
         j_obj_set(req, "model", j_str(model));
         if (prefer[0]) j_obj_set(req, "prefer", j_str(prefer));
@@ -658,11 +644,8 @@ int main(int argc, char **argv) {
         if (only[0]) j_obj_set(req, "only", j_str(only));
         if (now_override > 0) j_obj_set(req, "now_ms", j_int(now_override));
 
-        jval_t *resp = NULL;
-        bool ok = call_router(req, sock_path, force_direct, &resp, err, sizeof(err));
-        j_free(req);
-        if (!ok || !resp_check_ok(resp, err, sizeof(err))) {
-            j_free(resp);
+        jval_t *resp = router_call_ok(req, sock_path, force_direct, err, sizeof(err));
+        if (!resp) {
             fail(err);
             return 1;
         }
@@ -723,9 +706,7 @@ int main(int argc, char **argv) {
             return 1;
         }
 
-        jval_t *req = j_obj();
-        j_obj_set(req, "v", j_int(AUTH_ROUTER_WIRE_VERSION));
-        j_obj_set(req, "op", j_str("route"));
+        jval_t *req = new_req("route");
         j_obj_set(req, "routes", rarr);
         if (excl[0]) j_obj_set(req, "exclude_provider", j_str(excl));
         if (prefer[0]) j_obj_set(req, "prefer", j_str(prefer));
@@ -734,11 +715,8 @@ int main(int argc, char **argv) {
         if (only[0]) j_obj_set(req, "only", j_str(only));
         if (now_override > 0) j_obj_set(req, "now_ms", j_int(now_override));
 
-        jval_t *resp = NULL;
-        bool ok = call_router(req, sock_path, force_direct, &resp, err, sizeof(err));
-        j_free(req);
-        if (!ok || !resp_check_ok(resp, err, sizeof(err))) {
-            j_free(resp);
+        jval_t *resp = router_call_ok(req, sock_path, force_direct, err, sizeof(err));
+        if (!resp) {
             fail(err);
             return 1;
         }

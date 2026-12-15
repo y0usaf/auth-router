@@ -75,6 +75,7 @@ typedef struct {
 } kv_t;
 
 void login_list_free(login_list_t *l);
+const login_t *login_find(const login_list_t *l, const char *name);
 void hold_list_free(hold_list_t *h);
 void unavail_list_free(unavail_list_t *u);
 void cred_list_free(cred_list_t *c);

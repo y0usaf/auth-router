@@ -3,6 +3,7 @@
 
 #include "util.h"
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -559,5 +560,35 @@ void file_unlock(int fd) {
     if (fd >= 0) {
         flock(fd, LOCK_UN);
         close(fd);
+    }
+}
+
+void close_fds_except(int keep_fd) {
+    DIR *d = opendir("/proc/self/fd");
+    if (d) {
+        int dfd = dirfd(d);
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            int fd = atoi(de->d_name);
+            if (fd > 2 && fd != keep_fd && fd != dfd) close(fd);
+        }
+        closedir(d);
+        return;
+    }
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+    for (int fd = 3; fd < (int)max_fd; fd++) {
+        if (fd != keep_fd) close(fd);
+    }
+}
+
+void write_all(int fd, const char *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return;
+        off += (size_t)w;
     }
 }

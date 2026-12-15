@@ -6,7 +6,6 @@
 #include "quota.h"
 #include "store.h"
 #include "util.h"
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -76,21 +75,23 @@ static bool op_allowed_restricted(const char *op) {
            strcmp(op, "cool") == 0;
 }
 
+static const char *request_reject(const jval_t *req, bool restricted, const char **op_out) {
+    jval_t *ver = j_obj_get(req, "v");
+    if (!ver || ver->type != J_INT || ver->i != AUTH_ROUTER_WIRE_VERSION) return "unsupported wire version";
+    const char *op = j_str_at(req, "op");
+    if (!op[0]) return "missing op";
+    if (restricted && !op_allowed_restricted(op)) return "restricted socket: operation not permitted";
+    *op_out = op;
+    return NULL;
+}
+
 static bool cred_needs_refresh(const cred_t *c, int64_t now, int64_t lead_ms, char *err, size_t err_n) {
     if (strcmp(c->kind, "login") == 0) {
         login_list_t logins;
         if (!auth_load(&logins, err, err_n)) return false;
-        bool need = false;
-        for (size_t i = 0; i < logins.len; i++) {
-            if (strcmp(logins.items[i].name, c->name) == 0) {
-                if (logins.items[i].refresh[0] &&
-                    (!logins.items[i].access[0] ||
-                     (logins.items[i].expires > 0 && logins.items[i].expires - now <= lead_ms))) {
-                    need = true;
-                }
-                break;
-            }
-        }
+        const login_t *found = login_find(&logins, c->name);
+        bool need = found && found->refresh[0] &&
+                    (!found->access[0] || (found->expires > 0 && found->expires - now <= lead_ms));
         login_list_free(&logins);
         return need;
     }
@@ -136,13 +137,7 @@ static bool fill_cred_secret(const cred_t *c, jval_t *out, bool refresh_sync, ch
     if (strcmp(c->kind, "login") == 0) {
         login_list_t logins;
         if (!auth_load(&logins, err, err_n)) return false;
-        const login_t *found = NULL;
-        for (size_t i = 0; i < logins.len; i++) {
-            if (strcmp(logins.items[i].name, c->name) == 0) {
-                found = &logins.items[i];
-                break;
-            }
-        }
+        const login_t *found = login_find(&logins, c->name);
         if (!found) {
             login_list_free(&logins);
             snprintf(err, err_n, "login %s not found", c->name);
@@ -227,38 +222,21 @@ static bool fill_cred_secret(const cred_t *c, jval_t *out, bool refresh_sync, ch
 }
 
 static jval_t *build_status_or_list(bool include_holds, char *err, size_t err_n) {
-    login_list_t logins;
-    hold_list_t holds;
-    unavail_list_t unavail;
-    str_list_t order;
+    login_list_t logins = {0};
+    hold_list_t holds = {0};
+    unavail_list_t unavail = {0};
+    str_list_t order = {0};
     jval_t *keys = NULL;
+    jval_t *res = NULL;
 
     if (!auth_load(&logins, err, err_n)) return NULL;
-    if (!auth_holds(&holds, err, err_n)) {
-        login_list_free(&logins);
-        return NULL;
-    }
-    if (!auth_models(&unavail, err, err_n)) {
-        login_list_free(&logins);
-        hold_list_free(&holds);
-        return NULL;
-    }
-    if (!auth_names(&order, err, err_n)) {
-        login_list_free(&logins);
-        hold_list_free(&holds);
-        unavail_list_free(&unavail);
-        return NULL;
-    }
-    if (!ak_read(&keys, err, err_n)) {
-        login_list_free(&logins);
-        hold_list_free(&holds);
-        unavail_list_free(&unavail);
-        str_list_free(&order);
-        return NULL;
-    }
+    if (!auth_holds(&holds, err, err_n)) goto done;
+    if (!auth_models(&unavail, err, err_n)) goto done;
+    if (!auth_names(&order, err, err_n)) goto done;
+    if (!ak_read(&keys, err, err_n)) goto done;
 
     int64_t now = now_ms();
-    jval_t *res = make_ok();
+    res = make_ok();
     j_obj_set(res, "now_ms", j_int(now));
 
     jval_t *arr = j_arr();
@@ -379,6 +357,7 @@ static jval_t *build_status_or_list(bool include_holds, char *err, size_t err_n)
         j_obj_set(res, "unavailable", uarr);
     }
 
+done:
     j_free(keys);
     str_list_free(&order);
     unavail_list_free(&unavail);
@@ -579,6 +558,23 @@ static void cred_single_free(cred_t *c) {
     memset(c, 0, sizeof(*c));
 }
 
+static void route_base(jval_t *res, const policy_res_t *pres) {
+    j_obj_set(res, "http_status", j_int(pres->http_status));
+    j_obj_set(res, "retry_ms", j_int(pres->retry_ms));
+    j_obj_set(res, "retry_s", j_int(pres->retry_s));
+    j_obj_set(res, "primary_retry_ms", j_int(pres->primary_retry_ms));
+    j_obj_set(res, "is_fallback", j_bool(pres->is_fallback));
+    j_obj_set(res, "route_rank", j_int(pres->route_rank));
+    j_obj_set(res, "ready_cnt", j_int(pres->ready_cnt));
+}
+
+static void route_selected(jval_t *res, const policy_res_t *pres) {
+    j_obj_set(res, "provider", j_str(pres->provider));
+    j_obj_set(res, "model", j_str(pres->model));
+    j_obj_set(res, "login_id", j_str(pres->selected_id));
+    j_obj_set(res, "login", j_str(pres->selected_id));
+}
+
 static jval_t *build_route_response(const policy_res_t *pres, const cred_t *cred, bool has_cred, bool refresh_sync, char *err, size_t err_n) {
     if (!pres->has_selected && pres->acp_unsigned) {
         jval_t *res = make_err("no signed-in " ACP_PROVIDER " account; run: auth-router login " ACP_PROVIDER " <name>");
@@ -590,18 +586,9 @@ static jval_t *build_route_response(const policy_res_t *pres, const cred_t *cred
         return res;
     }
     jval_t *res = make_ok();
-    j_obj_set(res, "http_status", j_int(pres->http_status));
-    j_obj_set(res, "retry_ms", j_int(pres->retry_ms));
-    j_obj_set(res, "retry_s", j_int(pres->retry_s));
-    j_obj_set(res, "primary_retry_ms", j_int(pres->primary_retry_ms));
-    j_obj_set(res, "is_fallback", j_bool(pres->is_fallback));
-    j_obj_set(res, "route_rank", j_int(pres->route_rank));
-    j_obj_set(res, "ready_cnt", j_int(pres->ready_cnt));
+    route_base(res, pres);
     if (pres->has_selected && has_cred) {
-        j_obj_set(res, "provider", j_str(pres->provider));
-        j_obj_set(res, "model", j_str(pres->model));
-        j_obj_set(res, "login_id", j_str(pres->selected_id));
-        j_obj_set(res, "login", j_str(pres->selected_id));
+        route_selected(res, pres);
         if (!fill_cred_secret(cred, res, refresh_sync, err, err_n)) {
             j_free(res);
             return NULL;
@@ -985,15 +972,9 @@ static jval_t *exec_non_route_op(const jval_t *req, int64_t started_ms, bool bg_
 
 jval_t *router_exec_direct(const jval_t *req, bool restricted) {
     if (!req || req->type != J_OBJ) return make_err("request must be a JSON object");
-    jval_t *ver = j_obj_get(req, "v");
-    if (!ver || ver->type != J_INT || ver->i != AUTH_ROUTER_WIRE_VERSION) {
-        return make_err("unsupported wire version");
-    }
-    const char *op = j_str_at(req, "op");
-    if (!op[0]) return make_err("missing op");
-    if (restricted && !op_allowed_restricted(op)) {
-        return make_err("restricted socket: operation not permitted");
-    }
+    const char *op = NULL;
+    const char *rej = request_reject(req, restricted, &op);
+    if (rej) return make_err(rej);
     if (strcmp(op, "quota") == 0) {
         jval_t *q = quota_collect();
         quota_cache_absorb(q);
@@ -1059,6 +1040,15 @@ typedef struct {
     size_t waiter_cnt;
 } refresh_job_t;
 
+static refresh_waiter_t *add_waiter(refresh_job_t *jobs, int jidx, int cidx, uint64_t conn_id) {
+    if (jidx < 0 || jobs[jidx].waiter_cnt >= MAX_WAITERS) return NULL;
+    refresh_waiter_t *w = &jobs[jidx].waiters[jobs[jidx].waiter_cnt++];
+    memset(w, 0, sizeof(*w));
+    w->client_idx = cidx;
+    w->conn_id = conn_id;
+    return w;
+}
+
 static void client_close(client_t *c) {
     if (c->fd >= 0) close(c->fd);
     c->fd = -1;
@@ -1088,26 +1078,10 @@ static void client_queue_json(client_t *c, const jval_t *v) {
     }
 }
 
-static void close_inherited_fds_except(int keep_fd) {
-    DIR *d = opendir("/proc/self/fd");
-    if (d) {
-        int dfd = dirfd(d);
-        struct dirent *de;
-        while ((de = readdir(d)) != NULL) {
-            if (de->d_name[0] == '.') continue;
-            int fd = atoi(de->d_name);
-            if (fd > 2 && fd != keep_fd && fd != dfd) {
-                close(fd);
-            }
-        }
-        closedir(d);
-        return;
-    }
-    long max_fd = sysconf(_SC_OPEN_MAX);
-    if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
-    for (int fd = 3; fd < (int)max_fd; fd++) {
-        if (fd != keep_fd) close(fd);
-    }
+static void client_queue_err(client_t *c, const char *msg) {
+    jval_t *er = make_err(msg);
+    client_queue_json(c, er);
+    j_free(er);
 }
 
 static int find_job(refresh_job_t *jobs, const char *kind, const char *name) {
@@ -1122,14 +1096,7 @@ static int find_job(refresh_job_t *jobs, const char *kind, const char *name) {
 static void write_json_fd(int fd, const jval_t *v) {
     char *s = j_show(v);
     if (!s) return;
-    size_t len = strlen(s);
-    size_t off = 0;
-    while (off < len) {
-        ssize_t w = write(fd, s + off, len - off);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) break;
-        off += (size_t)w;
-    }
+    write_all(fd, s, strlen(s));
     free(s);
 }
 
@@ -1165,7 +1132,7 @@ static int start_refresh_job(refresh_job_t *jobs, const char *kind, const char *
     if (pid == 0) {
         signal(SIGINT, SIG_DFL);
         signal(SIGTERM, SIG_DFL);
-        close_inherited_fds_except(pfd[1]);
+        close_fds_except(pfd[1]);
         if (strcmp(kind, "quota") == 0) {
             jval_t *q = quota_collect();
             write_json_fd(pfd[1], q);
@@ -1181,20 +1148,18 @@ static int start_refresh_job(refresh_job_t *jobs, const char *kind, const char *
         if (strcmp(kind, "login") == 0) {
             login_list_t logins = {0};
             if (auth_load(&logins, werr, sizeof(werr))) {
-                for (size_t i = 0; i < logins.len; i++) {
-                    if (strcmp(logins.items[i].name, name) == 0) {
-                        login_t fresh;
-                        if (auth_fresh(&logins.items[i], &fresh, werr, sizeof(werr))) {
-                            j_obj_set(out, "ok", j_bool(true));
-                            j_obj_set(out, "access", j_str(fresh.access));
-                            j_obj_set(out, "expires", j_int(fresh.expires));
-                            free(fresh.name);
-                            free(fresh.access);
-                            free(fresh.refresh);
-                            free(fresh.verifier);
-                            ok = true;
-                        }
-                        break;
+                const login_t *found = login_find(&logins, name);
+                if (found) {
+                    login_t fresh;
+                    if (auth_fresh(found, &fresh, werr, sizeof(werr))) {
+                        j_obj_set(out, "ok", j_bool(true));
+                        j_obj_set(out, "access", j_str(fresh.access));
+                        j_obj_set(out, "expires", j_int(fresh.expires));
+                        free(fresh.name);
+                        free(fresh.access);
+                        free(fresh.refresh);
+                        free(fresh.verifier);
+                        ok = true;
                     }
                 }
                 login_list_free(&logins);
@@ -1285,23 +1250,12 @@ static void finish_refresh_job(refresh_job_t *job,
                 if (quota_ok) {
                     client_queue_json(c, parsed);
                 } else {
-                    jval_t *er = make_err("quota worker failed");
-                    client_queue_json(c, er);
-                    j_free(er);
+                    client_queue_err(c, "quota worker failed");
                 }
             } else if (ok) {
                 jval_t *res = make_ok();
-                j_obj_set(res, "http_status", j_int(w->pres.http_status));
-                j_obj_set(res, "retry_ms", j_int(0));
-                j_obj_set(res, "retry_s", j_int(0));
-                j_obj_set(res, "primary_retry_ms", j_int(w->pres.primary_retry_ms));
-                j_obj_set(res, "is_fallback", j_bool(w->pres.is_fallback));
-                j_obj_set(res, "route_rank", j_int(w->pres.route_rank));
-                j_obj_set(res, "ready_cnt", j_int(w->pres.ready_cnt));
-                j_obj_set(res, "provider", j_str(w->pres.provider));
-                j_obj_set(res, "model", j_str(w->pres.model));
-                j_obj_set(res, "login_id", j_str(w->pres.selected_id));
-                j_obj_set(res, "login", j_str(w->pres.selected_id));
+                route_base(res, &w->pres);
+                route_selected(res, &w->pres);
                 j_obj_set(res, "kind", j_str(w->cred.kind));
                 j_obj_set(res, "credential_id", j_str(w->cred.id));
                 j_obj_set(res, "access", j_str(access));
@@ -1309,9 +1263,7 @@ static void finish_refresh_job(refresh_job_t *job,
                 client_queue_json(c, res);
                 j_free(res);
             } else {
-                jval_t *er = make_err(rerr);
-                client_queue_json(c, er);
-                j_free(er);
+                client_queue_err(c, rerr);
             }
             if (c->fd >= 0 && drain_cnt < MAX_WAITERS) {
                 drain_idx[drain_cnt] = w->client_idx;
@@ -1444,37 +1396,17 @@ static void handle_client_line(client_t *clients,
                                bool bg_refresh) {
     client_t *c = &clients[cidx];
     jval_t *req = j_parse(line);
+    const char *op = NULL;
+    const char *rej = NULL;
     if (!req || req->type != J_OBJ) {
         j_free(req);
-        jval_t *er = make_err("invalid JSON request");
-        client_queue_json(c, er);
-        j_free(er);
+        client_queue_err(c, "invalid JSON request");
         return;
     }
-
-    jval_t *ver = j_obj_get(req, "v");
-    if (!ver || ver->type != J_INT || ver->i != AUTH_ROUTER_WIRE_VERSION) {
+    rej = request_reject(req, c->restricted, &op);
+    if (rej) {
         j_free(req);
-        jval_t *er = make_err("unsupported wire version");
-        client_queue_json(c, er);
-        j_free(er);
-        return;
-    }
-
-    const char *op = j_str_at(req, "op");
-    if (!op[0]) {
-        j_free(req);
-        jval_t *er = make_err("missing op");
-        client_queue_json(c, er);
-        j_free(er);
-        return;
-    }
-
-    if (c->restricted && !op_allowed_restricted(op)) {
-        j_free(req);
-        jval_t *er = make_err("restricted socket: operation not permitted");
-        client_queue_json(c, er);
-        j_free(er);
+        client_queue_err(c, rej);
         return;
     }
 
@@ -1483,18 +1415,12 @@ static void handle_client_line(client_t *clients,
         err[0] = '\0';
         int jidx = find_job(jobs, "quota", "");
         if (jidx < 0) jidx = start_refresh_job(jobs, "quota", "", 0, err, sizeof(err));
-        if (jidx >= 0 && jobs[jidx].waiter_cnt < MAX_WAITERS) {
-            refresh_waiter_t *w = &jobs[jidx].waiters[jobs[jidx].waiter_cnt++];
-            memset(w, 0, sizeof(*w));
-            w->client_idx = cidx;
-            w->conn_id = c->conn_id;
+        if (add_waiter(jobs, jidx, cidx, c->conn_id)) {
             c->waiting_refresh = true;
             j_free(req);
             return;
         }
-        jval_t *er = make_err(err[0] ? err : "too many quota waiters");
-        client_queue_json(c, er);
-        j_free(er);
+        client_queue_err(c, err[0] ? err : "too many quota waiters");
         j_free(req);
         return;
     }
@@ -1506,9 +1432,7 @@ static void handle_client_line(client_t *clients,
         char err[512];
         err[0] = '\0';
         if (!eval_route_plan(req, c->restricted, &pres, &cred, &has_cred, err, sizeof(err))) {
-            jval_t *er = make_err(err);
-            client_queue_json(c, er);
-            j_free(er);
+            client_queue_err(c, err);
             j_free(req);
             return;
         }
@@ -1519,10 +1443,8 @@ static void handle_client_line(client_t *clients,
             if (jidx < 0) {
                 jidx = start_refresh_job(jobs, cred.kind, cred.name, 60000, err, sizeof(err));
             }
-            if (jidx >= 0 && jobs[jidx].waiter_cnt < MAX_WAITERS) {
-                refresh_waiter_t *w = &jobs[jidx].waiters[jobs[jidx].waiter_cnt++];
-                w->client_idx = cidx;
-                w->conn_id = c->conn_id;
+            refresh_waiter_t *w = add_waiter(jobs, jidx, cidx, c->conn_id);
+            if (w) {
                 w->pres = pres;
                 w->cred = cred;
                 c->waiting_refresh = true;
@@ -1530,9 +1452,7 @@ static void handle_client_line(client_t *clients,
                 return;
             }
             cred_single_free(&cred);
-            jval_t *er = make_err(err[0] ? err : "failed to start refresh");
-            client_queue_json(c, er);
-            j_free(er);
+            client_queue_err(c, err[0] ? err : "failed to start refresh");
             j_free(req);
             return;
         }

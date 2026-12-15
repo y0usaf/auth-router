@@ -50,5 +50,7 @@ bool file_read(const char *path, char **out, size_t *out_len, bool *not_found);
 bool file_write_0600(const char *path, const char *data, size_t len);
 bool file_lock(const char *path, int *fd_out, char *err, size_t err_n);
 void file_unlock(int fd);
+void close_fds_except(int keep_fd);
+void write_all(int fd, const char *data, size_t len);
 
 #endif

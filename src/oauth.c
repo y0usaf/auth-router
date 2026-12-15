@@ -264,23 +264,14 @@ bool auth_fresh(const login_t *l, login_t *out, char *err, size_t err_n) {
     char lock_path[1088];
     state_path("/logins.lock", lock_path, sizeof(lock_path));
     int fd = -1;
-    if (!file_lock(lock_path, &fd, err, err_n)) {
-        file_unlock(rfd);
-        return false;
-    }
-
-    login_list_t cur = {0};
-    bool ok = auth_load(&cur, err, err_n);
-    bool already_fresh = false;
+    bool ok = false;
     char *refresh_tok = NULL;
+    login_list_t cur = {0};
+    if (!file_lock(lock_path, &fd, err, err_n)) goto done;
+    ok = auth_load(&cur, err, err_n);
+    bool already_fresh = false;
     if (ok) {
-        login_t *found = NULL;
-        for (size_t i = 0; i < cur.len; i++) {
-            if (strcmp(cur.items[i].name, l->name) == 0) {
-                found = &cur.items[i];
-                break;
-            }
-        }
+        const login_t *found = login_find(&cur, l->name);
         if (!found) {
             snprintf(err, err_n, "login %s was removed while it waited to refresh", l->name);
             ok = false;
@@ -296,8 +287,7 @@ bool auth_fresh(const login_t *l, login_t *out, char *err, size_t err_n) {
 
     if (!ok || already_fresh) {
         free(refresh_tok);
-        file_unlock(rfd);
-        return ok;
+        goto done;
     }
 
     jval_t *p = j_obj();
@@ -312,29 +302,20 @@ bool auth_fresh(const login_t *l, login_t *out, char *err, size_t err_n) {
     int64_t exp = 0;
     ok = auth_token_call(what, p, &acc, &ref, &exp, err, err_n);
     j_free(p);
-    if (!ok) {
-        file_unlock(rfd);
-        return false;
-    }
+    if (!ok) goto done;
 
     fd = -1;
     if (!file_lock(lock_path, &fd, err, err_n)) {
         free(acc);
         free(ref);
-        file_unlock(rfd);
-        return false;
+        ok = false;
+        goto done;
     }
 
     memset(&cur, 0, sizeof(cur));
     ok = auth_load(&cur, err, err_n);
     if (ok) {
-        login_t *found = NULL;
-        for (size_t i = 0; i < cur.len; i++) {
-            if (strcmp(cur.items[i].name, l->name) == 0) {
-                found = &cur.items[i];
-                break;
-            }
-        }
+        login_t *found = (login_t *)login_find(&cur, l->name);
         if (!found) {
             snprintf(err, err_n, "login %s was removed while refreshing", l->name);
             free(acc);
@@ -355,6 +336,7 @@ bool auth_fresh(const login_t *l, login_t *out, char *err, size_t err_n) {
     }
     login_list_free(&cur);
     file_unlock(fd);
+done:
     file_unlock(rfd);
     return ok;
 }
@@ -392,12 +374,10 @@ bool auth_login_interactive(const char *name, char *err, size_t err_n) {
         login_list_t cur = {0};
         login_t save = {(char *)name, "", "", 0, verifier};
         if (auth_load(&cur, err, err_n)) {
-            for (size_t i = 0; i < cur.len; i++) {
-                if (strcmp(cur.items[i].name, name) == 0) {
-                    save = cur.items[i];
-                    save.verifier = verifier;
-                    break;
-                }
+            const login_t *found = login_find(&cur, name);
+            if (found) {
+                save = *found;
+                save.verifier = verifier;
             }
         }
         bool ok = auth_store_login(&save, err, err_n);
@@ -601,36 +581,27 @@ bool oa_freshen_at(const char *name, const oa_tok_t *stored, int64_t at_ms, oa_t
     int rfd = -1;
     if (!file_lock(rlock, &rfd, err, err_n)) return false;
 
+    bool result = false;
     oa_tok_t cur = {0};
     bool found = false;
-    if (!oa_load(name, &cur, &found, err, err_n)) {
-        file_unlock(rfd);
-        return false;
-    }
+    if (!oa_load(name, &cur, &found, err, err_n)) goto done;
     if (!found) {
         snprintf(err, err_n, "OAuth login %s was removed while waiting to refresh", name);
-        oa_tok_free(&cur);
-        file_unlock(rfd);
-        return false;
+        goto done;
     }
     if (cur.access && cur.access[0] && (cur.expires == 0 || cur.expires > at_ms)) {
         *out = cur;
-        file_unlock(rfd);
-        return true;
+        memset(&cur, 0, sizeof(cur));
+        result = true;
+        goto done;
     }
     if (!cur.refresh || !cur.refresh[0]) {
         snprintf(err, err_n, "OAuth login %s has expired and has no refresh token", name);
-        oa_tok_free(&cur);
-        file_unlock(rfd);
-        return false;
+        goto done;
     }
 
     jval_t *entry = NULL;
-    if (!ak_get(name, &entry, err, err_n)) {
-        oa_tok_free(&cur);
-        file_unlock(rfd);
-        return false;
-    }
+    if (!ak_get(name, &entry, err, err_n)) goto done;
     const char *prov = entry ? ak_provider(name, entry) : name;
     char prov_copy[128];
     snprintf(prov_copy, sizeof(prov_copy), "%s", prov);
@@ -639,9 +610,7 @@ bool oa_freshen_at(const char *name, const oa_tok_t *stored, int64_t at_ms, oa_t
     const char *turl = token_url_for(prov_copy);
     if (!*turl) {
         snprintf(err, err_n, "%s: token refresh URL not configured", prov_copy);
-        oa_tok_free(&cur);
-        file_unlock(rfd);
-        return false;
+        goto done;
     }
     bool is_cursor = strcmp(prov_copy, "cursor") == 0;
     sb_t form;
@@ -666,36 +635,28 @@ bool oa_freshen_at(const char *name, const oa_tok_t *stored, int64_t at_ms, oa_t
     };
     http_resp_t resp;
     char herr[256];
-    bool ok = http_request("POST", turl, form.data, hdrs, 2, 120000, &resp, herr, sizeof(herr));
+    bool got = http_request("POST", turl, form.data, hdrs, 2, 120000, &resp, herr, sizeof(herr));
     sb_free(&form);
-    if (!ok) {
+    if (!got) {
         snprintf(err, err_n, "%s refresh: %s", name, herr);
-        oa_tok_free(&cur);
-        file_unlock(rfd);
-        return false;
+        goto done;
     }
     if (is_cursor ? (resp.status < 200 || resp.status > 299) : resp.status != 200) {
         snprintf(err, err_n, "%s refresh: HTTP %d: %s", name, resp.status, resp.body ? resp.body : "");
         http_resp_free(&resp);
-        oa_tok_free(&cur);
-        file_unlock(rfd);
-        return false;
+        goto done;
     }
     jval_t *j = j_parse(resp.body ? resp.body : "");
     http_resp_free(&resp);
     if (!j) {
         snprintf(err, err_n, "%s refresh: invalid JSON", name);
-        oa_tok_free(&cur);
-        file_unlock(rfd);
-        return false;
+        goto done;
     }
     jval_t *logout = is_cursor ? j_obj_get(j, "shouldLogout") : NULL;
     if (logout && logout->type == J_BOOL && logout->b) {
         j_free(j);
         snprintf(err, err_n, "%s refresh: invalid_grant: Cursor ended this session; run auth-router login %s again", name, name);
-        oa_tok_free(&cur);
-        file_unlock(rfd);
-        return false;
+        goto done;
     }
     const char *acc = j_str_at(j, "access_token");
     const char *ref = j_str_at(j, "refresh_token");
@@ -704,22 +665,20 @@ bool oa_freshen_at(const char *name, const oa_tok_t *stored, int64_t at_ms, oa_t
     if (!*acc) {
         j_free(j);
         snprintf(err, err_n, "%s refresh: missing access_token", name);
-        oa_tok_free(&cur);
-        file_unlock(rfd);
-        return false;
+        goto done;
     }
     out->access = xstrdup(acc);
     out->refresh = xstrdup(*ref ? ref : cur.refresh);
     out->expires = is_cursor ? cursor_expiry(acc) : now_ms() + secs * 1000;
     out->extra = j_clone(cur.extra);
     j_free(j);
-    bool saved = oa_save_named(prov_copy, name, out, err, err_n);
-    if (!saved) oa_tok_free(out);
+    result = oa_save_named(prov_copy, name, out, err, err_n);
+    if (!result) oa_tok_free(out);
+done:
     oa_tok_free(&cur);
     file_unlock(rfd);
-    return saved;
+    return result;
 }
-
 static bool flows_read(jval_t **out, char *err, size_t err_n) {
     char path[1024];
     state_path("/flows.json", path, sizeof(path));

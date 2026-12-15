@@ -35,6 +35,13 @@ static void login_list_push(login_list_t *l, const login_t *item) {
     l->len++;
 }
 
+const login_t *login_find(const login_list_t *l, const char *name) {
+    for (size_t i = 0; i < l->len; i++) {
+        if (strcmp(l->items[i].name, name) == 0) return &l->items[i];
+    }
+    return NULL;
+}
+
 void hold_list_free(hold_list_t *h) {
     for (size_t i = 0; i < h->len; i++) {
         free(h->items[i].id);
@@ -139,6 +146,22 @@ bool auth_valid_name(const char *name, char *err, size_t err_n) {
             snprintf(err, err_n, "a login name is not empty and has no space, tab or newline");
             return false;
         }
+    }
+    return true;
+}
+
+static bool valid_id(const char *id, char *err, size_t err_n) {
+    if (!id || !id[0] || strchr(id, '\t') || strchr(id, '\r') || strchr(id, '\n')) {
+        snprintf(err, err_n, "invalid credential id");
+        return false;
+    }
+    return true;
+}
+
+static bool valid_model(const char *model, char *err, size_t err_n) {
+    if (model && (strchr(model, '\t') || strchr(model, '\r') || strchr(model, '\n'))) {
+        snprintf(err, err_n, "a model id has no tab or newline");
+        return false;
     }
     return true;
 }
@@ -251,28 +274,7 @@ bool auth_save(const login_list_t *list, char *err, size_t err_n) {
     return ok;
 }
 
-bool auth_store_login(const login_t *l, char *err, size_t err_n) {
-    char lock_path[1024];
-    state_path("/logins.lock", lock_path, sizeof(lock_path));
-    int fd = -1;
-    if (!file_lock(lock_path, &fd, err, err_n)) return false;
-    login_list_t cur = {0};
-    bool ok = auth_load(&cur, err, err_n);
-    if (ok) {
-        login_list_t next = {0};
-        for (size_t i = 0; i < cur.len; i++) {
-            if (strcmp(cur.items[i].name, l->name) != 0) login_list_push(&next, &cur.items[i]);
-        }
-        login_list_push(&next, l);
-        ok = auth_save(&next, err, err_n);
-        login_list_free(&next);
-    }
-    login_list_free(&cur);
-    file_unlock(fd);
-    return ok;
-}
-
-bool auth_remove_login(const char *name, char *err, size_t err_n) {
+static bool auth_mutate_logins(const char *name, const login_t *add, char *err, size_t err_n) {
     char lock_path[1024];
     state_path("/logins.lock", lock_path, sizeof(lock_path));
     int fd = -1;
@@ -284,12 +286,21 @@ bool auth_remove_login(const char *name, char *err, size_t err_n) {
         for (size_t i = 0; i < cur.len; i++) {
             if (strcmp(cur.items[i].name, name) != 0) login_list_push(&next, &cur.items[i]);
         }
+        if (add) login_list_push(&next, add);
         ok = auth_save(&next, err, err_n);
         login_list_free(&next);
     }
     login_list_free(&cur);
     file_unlock(fd);
     return ok;
+}
+
+bool auth_store_login(const login_t *l, char *err, size_t err_n) {
+    return auth_mutate_logins(l->name, l, err, err_n);
+}
+
+bool auth_remove_login(const char *name, char *err, size_t err_n) {
+    return auth_mutate_logins(name, NULL, err, err_n);
 }
 
 bool auth_is_login(const char *name, bool *out, char *err, size_t err_n) {
@@ -421,12 +432,7 @@ bool ak_get(const char *name, jval_t **out, char *err, size_t err_n) {
     return true;
 }
 
-bool ak_put(const char *name, jval_t *entry, char *err, size_t err_n) {
-    if (!ak_valid(name)) {
-        j_free(entry);
-        snprintf(err, err_n, "invalid credential name");
-        return false;
-    }
+static bool ak_update(const char *name, jval_t *entry, char *err, size_t err_n) {
     char lock_path[1088];
     state_path("/auth.json.lock", lock_path, sizeof(lock_path));
     int lfd = -1;
@@ -440,33 +446,32 @@ bool ak_put(const char *name, jval_t *entry, char *err, size_t err_n) {
         j_free(entry);
         return false;
     }
-    j_obj_set(root, name, entry);
-    bool ok = ak_write(root, err, err_n);
+    bool ok;
+    if (entry) {
+        j_obj_set(root, name, entry);
+        ok = ak_write(root, err, err_n);
+    } else if (!j_obj_del(root, name)) {
+        snprintf(err, err_n, "no stored credential for %s", name);
+        ok = false;
+    } else {
+        ok = ak_write(root, err, err_n);
+    }
     j_free(root);
     file_unlock(lfd);
     return ok;
 }
 
+bool ak_put(const char *name, jval_t *entry, char *err, size_t err_n) {
+    if (!ak_valid(name)) {
+        j_free(entry);
+        snprintf(err, err_n, "invalid credential name");
+        return false;
+    }
+    return ak_update(name, entry, err, err_n);
+}
+
 bool ak_remove(const char *name, char *err, size_t err_n) {
-    char lock_path[1088];
-    state_path("/auth.json.lock", lock_path, sizeof(lock_path));
-    int lfd = -1;
-    if (!file_lock(lock_path, &lfd, err, err_n)) return false;
-    jval_t *root = NULL;
-    if (!ak_read(&root, err, err_n)) {
-        file_unlock(lfd);
-        return false;
-    }
-    if (!j_obj_del(root, name)) {
-        j_free(root);
-        file_unlock(lfd);
-        snprintf(err, err_n, "no stored credential for %s", name);
-        return false;
-    }
-    bool ok = ak_write(root, err, err_n);
-    j_free(root);
-    file_unlock(lfd);
-    return ok;
+    return ak_update(name, NULL, err, err_n);
 }
 
 bool ak_set_named(const char *provider, const char *name, const char *key, char *err, size_t err_n) {
@@ -660,14 +665,7 @@ static bool record_hold(const char *id, const char *model, int64_t now, int64_t 
 
 bool auth_limit(const char *id, const char *model, int status, const kv_t *headers, size_t hcnt, int64_t cooldown_ms, bool *limited_out, char *err, size_t err_n) {
     *limited_out = false;
-    if (!id || !id[0] || strchr(id, '\t') || strchr(id, '\r') || strchr(id, '\n')) {
-        snprintf(err, err_n, "invalid credential id");
-        return false;
-    }
-    if (model && (strchr(model, '\t') || strchr(model, '\r') || strchr(model, '\n'))) {
-        snprintf(err, err_n, "a model id has no tab or newline");
-        return false;
-    }
+    if (!valid_id(id, err, err_n) || !valid_model(model, err, err_n)) return false;
     if (cooldown_ms < 0 || cooldown_ms > AUTH_MAX_COOLDOWN_MS) {
         snprintf(err, err_n, "cooldown_ms out of range");
         return false;
@@ -682,14 +680,7 @@ bool auth_limit(const char *id, const char *model, int status, const kv_t *heade
 }
 
 bool auth_disable(const char *id, const char *model, int64_t cooldown_ms, char *err, size_t err_n) {
-    if (!id || !id[0] || strchr(id, '\t') || strchr(id, '\r') || strchr(id, '\n')) {
-        snprintf(err, err_n, "invalid credential id");
-        return false;
-    }
-    if (model && (strchr(model, '\t') || strchr(model, '\r') || strchr(model, '\n'))) {
-        snprintf(err, err_n, "a model id has no tab or newline");
-        return false;
-    }
+    if (!valid_id(id, err, err_n) || !valid_model(model, err, err_n)) return false;
     if (cooldown_ms <= 0 || cooldown_ms > AUTH_MAX_COOLDOWN_MS) {
         snprintf(err, err_n, "cooldown_ms out of range");
         return false;
@@ -710,10 +701,7 @@ bool auth_disabled_hold(const hold_list_t *holds, const char *id, int64_t now, i
 
 bool auth_oauth_disallowed(const char *id, int status, const char *body, int64_t cooldown_ms, bool *disallowed_out, char *err, size_t err_n) {
     *disallowed_out = false;
-    if (!id || !id[0] || strchr(id, '\t') || strchr(id, '\r') || strchr(id, '\n')) {
-        snprintf(err, err_n, "invalid credential id");
-        return false;
-    }
+    if (!valid_id(id, err, err_n)) return false;
     if (cooldown_ms < 0 || cooldown_ms > AUTH_MAX_COOLDOWN_MS) {
         snprintf(err, err_n, "cooldown_ms out of range");
         return false;
@@ -766,11 +754,8 @@ bool auth_unavailable(const char *id, const char *model, const unavail_list_t *r
 }
 
 bool auth_model_update(const char *id, const char *model, bool missing, char *err, size_t err_n) {
-    if (!id || !id[0] || strchr(id, '\t') || strchr(id, '\r') || strchr(id, '\n')) {
-        snprintf(err, err_n, "invalid credential id");
-        return false;
-    }
-    if (missing && (!model || !model[0] || strchr(model, '\t') || strchr(model, '\r') || strchr(model, '\n'))) {
+    if (!valid_id(id, err, err_n)) return false;
+    if (missing && (!model || !model[0] || !valid_model(model, err, err_n))) {
         snprintf(err, err_n, "invalid model id");
         return false;
     }

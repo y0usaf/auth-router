@@ -25,14 +25,7 @@ static int64_t effective_hold_until(const hold_list_t *holds, const char *id, co
 }
 
 static bool is_model_unavail(const unavail_list_t *unavail, const char *id, const char *model) {
-    if (!unavail || !model || !model[0]) return false;
-    for (size_t i = 0; i < unavail->len; i++) {
-        const unavail_t *u = &unavail->items[i];
-        if (u->id && u->model && strcmp(u->id, id) == 0 && strcmp(u->model, model) == 0) {
-            return true;
-        }
-    }
-    return false;
+    return unavail && model && model[0] && auth_unavailable(id, model, unavail);
 }
 
 bool policy_route(const route_req_t *req, policy_res_t *out, char *err, size_t err_n) {

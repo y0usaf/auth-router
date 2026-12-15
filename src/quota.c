@@ -7,7 +7,6 @@
 #include "store.h"
 #include "util.h"
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -336,13 +335,7 @@ static void probe_anthropic(const cred_t *c, jval_t *row, qerr_t *e) {
         snprintf(e->err, sizeof(e->err), "%.300s", err);
         return;
     }
-    const login_t *found = NULL;
-    for (size_t i = 0; i < logins.len; i++) {
-        if (strcmp(logins.items[i].name, c->name) == 0) {
-            found = &logins.items[i];
-            break;
-        }
-    }
+    const login_t *found = login_find(&logins, c->name);
     if (!found) {
         login_list_free(&logins);
         snprintf(e->err, sizeof(e->err), "login not found");
@@ -650,36 +643,6 @@ static qcache_t *cache_find(const char *id) {
         if (strcmp(g_cache[i].id, id) == 0) return &g_cache[i];
     }
     return NULL;
-}
-
-static void close_fds_except(int keep) {
-    DIR *d = opendir("/proc/self/fd");
-    if (d) {
-        int dfd = dirfd(d);
-        struct dirent *de;
-        while ((de = readdir(d)) != NULL) {
-            if (de->d_name[0] == '.') continue;
-            int fd = atoi(de->d_name);
-            if (fd > 2 && fd != keep && fd != dfd) close(fd);
-        }
-        closedir(d);
-        return;
-    }
-    long max_fd = sysconf(_SC_OPEN_MAX);
-    if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
-    for (int fd = 3; fd < (int)max_fd; fd++) {
-        if (fd != keep) close(fd);
-    }
-}
-
-static void write_all(int fd, const char *s, size_t len) {
-    size_t off = 0;
-    while (off < len) {
-        ssize_t w = write(fd, s + off, len - off);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) return;
-        off += (size_t)w;
-    }
 }
 
 static void orphan(pid_t pid) {
