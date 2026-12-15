@@ -33,4 +33,5 @@ On `token`, `--only` may name an ordered list, `antigravity-acp:agy2,antigravity
 ```sh
 nix build --no-link
 nix flake check
+python3 tests/oracle.py ./auth-router
 ```

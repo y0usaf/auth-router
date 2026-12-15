@@ -213,6 +213,19 @@
               mkdir -p "$out"
               echo "ok" > "$out/result"
             '';
+          oracle = pkgs.runCommand "auth-router-oracle"
+            {
+              nativeBuildInputs = [
+                pkgs.python3
+                pkgs.binutils
+              ];
+            }
+            ''
+              env -i PATH="$PATH" TMPDIR="$TMPDIR" \
+                python3 ${self}/tests/oracle.py ${pkg}/bin/auth-router
+              mkdir -p "$out"
+              echo "ok" > "$out/result"
+            '';
         }
       );
     };
