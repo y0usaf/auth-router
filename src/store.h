@@ -138,7 +138,6 @@ bool acp_email(const char *name, char *out, size_t n);
 void acp_token_path(const char *name, char *out, size_t n);
 bool acp_signed(const char *name);
 void acp_note(const char *name, char *out, size_t n);
-bool acp_active(char *out, size_t n, bool *has_active, char *err, size_t err_n);
 bool acp_free(const char *name, char *err, size_t err_n);
 bool acp_add(const char *name, char *err, size_t err_n);
 bool acp_activate(const char *name, char *err, size_t err_n);

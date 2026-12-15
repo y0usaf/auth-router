@@ -66,11 +66,6 @@ static bool has_crlf(const char *s) {
     return false;
 }
 
-static void set_cloexec(int fd) {
-    int fl = fcntl(fd, F_GETFD, 0);
-    if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
-}
-
 static bool parse_url(const char *url, parsed_url_t *out, char *err, size_t err_n) {
     memset(out, 0, sizeof(*out));
     if (!url || !url[0] || has_ctl_or_crlf(url)) {

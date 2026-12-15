@@ -31,11 +31,6 @@
 #define MAX_JOB_RESULT_BYTES (1024 * 1024)
 #define CLIENT_IDLE_TIMEOUT_MS (30 * 1000)
 
-static void set_cloexec(int fd) {
-    int fl = fcntl(fd, F_GETFD, 0);
-    if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
-}
-
 static volatile sig_atomic_t g_stop = 0;
 
 static void on_signal(int sig) {

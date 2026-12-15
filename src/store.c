@@ -9,12 +9,6 @@
 #include <string.h>
 #include <sys/stat.h>
 
-static char *xstrdup(const char *s) {
-    char *p = strdup(s ? s : "");
-    if (!p) abort();
-    return p;
-}
-
 void login_list_free(login_list_t *l) {
     for (size_t i = 0; i < l->len; i++) {
         free(l->items[i].name);
@@ -1160,37 +1154,6 @@ void acp_note(const char *name, char *out, size_t n) {
     if (!acp_signed(name)) snprintf(out, n, "not signed in");
     else if (acp_email(name, email, sizeof(email))) snprintf(out, n, "signed in as %s", email);
     else snprintf(out, n, "signed in");
-}
-
-bool acp_active(char *out, size_t n, bool *has_active, char *err, size_t err_n) {
-    *has_active = false;
-    out[0] = '\0';
-    jval_t *ak = NULL;
-    if (!ak_read(&ak, err, err_n)) return false;
-    str_list_t names = {0};
-    for (size_t i = 0; i < ak->obj_len; i++) {
-        if (acp_is(ak->obj[i].key, ak->obj[i].val)) str_list_push(&names, ak->obj[i].key);
-    }
-    j_free(ak);
-    str_list_t order = {0};
-    if (!auth_names(&order, err, err_n)) {
-        str_list_free(&names);
-        return false;
-    }
-    for (size_t i = 0; i < order.len; i++) {
-        if (str_list_has(&names, order.items[i])) {
-            snprintf(out, n, "%s", order.items[i]);
-            *has_active = true;
-            break;
-        }
-    }
-    if (!*has_active && names.len > 0) {
-        snprintf(out, n, "%s", names.items[0]);
-        *has_active = true;
-    }
-    str_list_free(&order);
-    str_list_free(&names);
-    return true;
 }
 
 bool acp_free(const char *name, char *err, size_t err_n) {

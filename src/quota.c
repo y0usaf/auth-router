@@ -50,11 +50,6 @@ static size_t g_cache_len;
 static pid_t g_orphans[Q_MAX * 4];
 static size_t g_orphan_len;
 
-static const char *env_or(const char *name, const char *fallback) {
-    const char *v = getenv(name);
-    return (v && *v) ? v : fallback;
-}
-
 static int64_t env_ms(const char *name, int64_t fallback) {
     const char *v = getenv(name);
     int64_t n = 0;
@@ -66,15 +61,6 @@ static int64_t min_interval(const char *provider) {
     int64_t all = env_ms("AUTH_ROUTER_QUOTA_MIN_MS", -1);
     if (all >= 0) return all;
     return strcmp(provider, "anthropic") == 0 ? Q_ANTHROPIC_MIN_MS : Q_MIN_MS;
-}
-
-static int64_t days_civil(int64_t y, int64_t m, int64_t d) {
-    y -= (m <= 2);
-    int64_t era = (y >= 0 ? y : y - 399) / 400;
-    int64_t yoe = y - era * 400;
-    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
-    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097 + doe - 719468;
 }
 
 static bool digits(const char *s, int n, int64_t *out) {
@@ -124,7 +110,7 @@ static int64_t iso_ms(const char *s) {
         p = q + 2;
     }
     if (*p) return 0;
-    int64_t ms = ((days_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se) - off) * 1000 + frac;
+    int64_t ms = ((days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se) - off) * 1000 + frac;
     return ms > 0 ? ms : 0;
 }
 
@@ -184,7 +170,7 @@ static int64_t retry_after_s(const char *v, int64_t now) {
     const char *m = strstr(mons, mon);
     if (!m || (m - mons) % 3 != 0) return 0;
     if (dd < 1 || dd > 31 || hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 60) return 0;
-    int64_t at = days_civil(yy, (m - mons) / 3 + 1, dd) * 86400 + hh * 3600 + mm * 60 + ss;
+    int64_t at = days_from_civil(yy, (m - mons) / 3 + 1, dd) * 86400 + hh * 3600 + mm * 60 + ss;
     int64_t left = at - now / 1000;
     return (left > 0 && left < 31536000) ? left : 0;
 }

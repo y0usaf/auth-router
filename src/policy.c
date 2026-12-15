@@ -161,30 +161,3 @@ bool policy_route(const route_req_t *req, policy_res_t *out, char *err, size_t e
 
     return true;
 }
-
-bool policy_select(const policy_req_t *req, policy_res_t *out, char *err, size_t err_n) {
-    route_cand_t rc;
-    memset(&rc, 0, sizeof(rc));
-    rc.rank = 0;
-    if ((req->provider && strlen(req->provider) >= sizeof(rc.provider)) ||
-        (req->model && strlen(req->model) >= sizeof(rc.model))) {
-        snprintf(err, err_n, "route provider/model too long");
-        return false;
-    }
-    snprintf(rc.provider, sizeof(rc.provider), "%s", req->provider ? req->provider : "");
-    snprintf(rc.model, sizeof(rc.model), "%s", req->model ? req->model : "");
-
-    route_req_t rr;
-    memset(&rr, 0, sizeof(rr));
-    rr.now_ms = req->now_ms;
-    rr.routes = &rc;
-    rr.route_cnt = 1;
-    rr.exclude_provider = "";
-    rr.prefer_id = req->prefer_id;
-    rr.top_id = req->top_id;
-    rr.rotate_from_id = req->rotate_from_id;
-    rr.pool = req->pool;
-    rr.holds = req->holds;
-    rr.unavail = req->unavail;
-    return policy_route(&rr, out, err, err_n);
-}

@@ -13,12 +13,6 @@ static const char *AUTH_SCOPE =
 static const char *AUTH_PAGE =
     "<!doctype html><meta charset=utf-8><title>Signed in</title><p>Signed in. You can close this tab.</p>";
 
-static char *xstrdup(const char *s) {
-    char *p = strdup(s ? s : "");
-    if (!p) abort();
-    return p;
-}
-
 void oa_tok_free(oa_tok_t *t) {
     free(t->access);
     free(t->refresh);
@@ -54,11 +48,6 @@ const char *oa_flow_kind(const char *id) {
     }
     if (strcmp(id, "cursor") == 0) return "poll";
     return "";
-}
-
-static const char *env_or(const char *name, const char *fallback) {
-    const char *v = getenv(name);
-    return (v && *v) ? v : fallback;
 }
 
 void auth_link(const char *redirect, const char *challenge, const char *state, sb_t *out) {
@@ -252,14 +241,18 @@ static void refresh_lock_path(const char *kind, const char *name, char *out, siz
     state_path(rel, out, n);
 }
 
+static void login_token_copy(login_t *out, const login_t *in) {
+    out->name = xstrdup(in->name);
+    out->access = xstrdup(in->access);
+    out->refresh = xstrdup(in->refresh);
+    out->expires = in->expires;
+    out->verifier = xstrdup(in->verifier);
+}
+
 bool auth_fresh(const login_t *l, login_t *out, char *err, size_t err_n) {
     memset(out, 0, sizeof(*out));
     if (l->expires - AUTH_MARGIN_MS > now_ms()) {
-        out->name = xstrdup(l->name);
-        out->access = xstrdup(l->access);
-        out->refresh = xstrdup(l->refresh);
-        out->expires = l->expires;
-        out->verifier = xstrdup(l->verifier);
+        login_token_copy(out, l);
         return true;
     }
 
@@ -292,11 +285,7 @@ bool auth_fresh(const login_t *l, login_t *out, char *err, size_t err_n) {
             snprintf(err, err_n, "login %s was removed while it waited to refresh", l->name);
             ok = false;
         } else if (found->expires - AUTH_MARGIN_MS > now_ms()) {
-            out->name = xstrdup(found->name);
-            out->access = xstrdup(found->access);
-            out->refresh = xstrdup(found->refresh);
-            out->expires = found->expires;
-            out->verifier = xstrdup(found->verifier);
+            login_token_copy(out, found);
             already_fresh = true;
         } else {
             refresh_tok = xstrdup(found->refresh);
@@ -358,13 +347,7 @@ bool auth_fresh(const login_t *l, login_t *out, char *err, size_t err_n) {
             found->refresh = ref;
             found->expires = exp;
             ok = auth_save(&cur, err, err_n);
-            if (ok) {
-                out->name = xstrdup(found->name);
-                out->access = xstrdup(found->access);
-                out->refresh = xstrdup(found->refresh);
-                out->expires = found->expires;
-                out->verifier = xstrdup(found->verifier);
-            }
+            if (ok) login_token_copy(out, found);
         }
     } else {
         free(acc);

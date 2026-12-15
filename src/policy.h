@@ -43,19 +43,6 @@ typedef struct {
     char held_id[128];
 } policy_res_t;
 
-typedef struct {
-    int64_t now_ms;
-    const char *provider;
-    const char *model;
-    const char *prefer_id;
-    const char *top_id;
-    const char *rotate_from_id;
-    const cred_list_t *pool;
-    const hold_list_t *holds;
-    const unavail_list_t *unavail;
-} policy_req_t;
-
 bool policy_route(const route_req_t *req, policy_res_t *out, char *err, size_t err_n);
-bool policy_select(const policy_req_t *req, policy_res_t *out, char *err, size_t err_n);
 
 #endif

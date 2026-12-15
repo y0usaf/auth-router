@@ -15,6 +15,22 @@
 #include <time.h>
 #include <unistd.h>
 
+char *xstrdup(const char *s) {
+    char *p = strdup(s ? s : "");
+    if (!p) abort();
+    return p;
+}
+
+const char *env_or(const char *name, const char *fallback) {
+    const char *v = getenv(name);
+    return (v && *v) ? v : fallback;
+}
+
+void set_cloexec(int fd) {
+    int fl = fcntl(fd, F_GETFD, 0);
+    if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+}
+
 void sb_init(sb_t *sb) {
     sb->cap = 64;
     sb->len = 0;
@@ -272,12 +288,6 @@ char *str_trim(char *s) {
     return s;
 }
 
-void str_lower_copy(const char *s, char *out, size_t n) {
-    size_t i = 0;
-    for (; s[i] && i + 1 < n; i++) out[i] = (char)tolower((unsigned char)s[i]);
-    out[i] = '\0';
-}
-
 bool str_to_i64(const char *s, int64_t *out) {
     if (!s || !*s) return false;
     char *end = NULL;
@@ -288,7 +298,7 @@ bool str_to_i64(const char *s, int64_t *out) {
     return true;
 }
 
-static int64_t days_from_civil(int64_t y, int64_t m, int64_t d) {
+int64_t days_from_civil(int64_t y, int64_t m, int64_t d) {
     y -= (m <= 2);
     int64_t era = (y >= 0 ? y : y - 399) / 400;
     int64_t yoe = y - era * 400;
