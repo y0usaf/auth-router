@@ -1009,7 +1009,7 @@ bool auth_credential_pick(const str_list_t *names, const cred_list_t *pool, cred
     return true;
 }
 
-bool auth_credentials(cred_list_t *out, char *err, size_t err_n) {
+static bool auth_credentials_load(bool signed_logins_only, cred_list_t *out, char *err, size_t err_n) {
     memset(out, 0, sizeof(*out));
     login_list_t logins = {0};
     if (!auth_load(&logins, err, err_n)) return false;
@@ -1026,6 +1026,7 @@ bool auth_credentials(cred_list_t *out, char *err, size_t err_n) {
     }
     cred_list_t pool = {0};
     for (size_t i = 0; i < logins.len; i++) {
+        if (signed_logins_only && !logins.items[i].access[0]) continue;
         char id[256];
         auth_id_for_login(logins.items[i].name, id, sizeof(id));
         cred_list_push(&pool, logins.items[i].name, "anthropic", id, "login", true);
@@ -1049,31 +1050,12 @@ bool auth_credentials(cred_list_t *out, char *err, size_t err_n) {
     return ok;
 }
 
+bool auth_credentials(cred_list_t *out, char *err, size_t err_n) {
+    return auth_credentials_load(false, out, err, err_n);
+}
+
 bool auth_routable_credentials(cred_list_t *out, char *err, size_t err_n) {
-    memset(out, 0, sizeof(*out));
-    login_list_t logins = {0};
-    if (!auth_load(&logins, err, err_n)) return false;
-    cred_list_t all = {0};
-    if (!auth_credentials(&all, err, err_n)) {
-        login_list_free(&logins);
-        return false;
-    }
-    for (size_t i = 0; i < all.len; i++) {
-        if (strcmp(all.items[i].kind, "login") == 0) {
-            bool fin = false;
-            for (size_t j = 0; j < logins.len; j++) {
-                if (strcmp(logins.items[j].name, all.items[i].name) == 0 && logins.items[j].access[0]) {
-                    fin = true;
-                    break;
-                }
-            }
-            if (!fin) continue;
-        }
-        cred_list_push(out, all.items[i].name, all.items[i].provider, all.items[i].id, all.items[i].kind, all.items[i].ready);
-    }
-    cred_list_free(&all);
-    login_list_free(&logins);
-    return true;
+    return auth_credentials_load(true, out, err, err_n);
 }
 
 bool acp_name_ok(const char *name) {
