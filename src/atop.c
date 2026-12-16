@@ -473,16 +473,6 @@ static void render_table(const jval_t *resp, sb_t *out) {
     }
 }
 
-static void emit_all(int fd, const char *data, size_t len) {
-    size_t off = 0;
-    while (data && off < len) {
-        ssize_t w = write(fd, data + off, len - off);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) return;
-        off += (size_t)w;
-    }
-}
-
 static int once(const char *sock_path, bool force_direct, bool json) {
     char err[256];
     err[0] = '\0';
@@ -502,7 +492,7 @@ static int once(const char *sock_path, bool force_direct, bool json) {
         sb_init(&sb);
         render_table(resp, &sb);
         fflush(stdout);
-        emit_all(STDOUT_FILENO, sb.data, sb.len);
+        write_all(STDOUT_FILENO, sb.data, sb.len);
         sb_free(&sb);
     } else {
         fprintf(stderr, "atop: %s\n", j_str_at(resp, "error")[0] ? j_str_at(resp, "error") : "quota request failed");
@@ -1723,8 +1713,8 @@ static void start_fetch(ui_t *u) {
         }
         char *s = j_show(r);
         if (s) {
-            emit_all(p[1], s, strlen(s));
-            emit_all(p[1], "\n", 1);
+            write_all(p[1], s, strlen(s));
+            write_all(p[1], "\n", 1);
         }
         _exit(0);
     }
@@ -1926,7 +1916,7 @@ static int tui(const char *sock_path, bool force_direct) {
         draw_screen(&u);
         out.len = 0;
         flush(&out);
-        if (out.len) emit_all(STDOUT_FILENO, out.data, out.len);
+        if (out.len) write_all(STDOUT_FILENO, out.data, out.len);
         int64_t t = now_ms();
         int timeout = (int)(1000 - (clock_ms() % 1000));
         if (g_now_fixed > 0) timeout = 1000;

@@ -240,6 +240,15 @@ static bool anth_shape(const jval_t *j) {
     return false;
 }
 
+static int64_t window_reset(const jval_t *w, int64_t now) {
+    int64_t reset = reset_value(j_obj_get(w, "reset_at"));
+    double after = 0;
+    if (!reset && num_value(j_obj_get(w, "reset_after_seconds"), &after) && after > 0 && after < 1e9) {
+        reset = now + (int64_t)after * 1000;
+    }
+    return reset;
+}
+
 static void anth_window(jval_t *wins, const char *label, const jval_t *o) {
     if (!o || o->type != J_OBJ || !j_obj_get(o, "utilization")) return;
     double u = 0;
@@ -354,10 +363,7 @@ static void probe_anthropic(const cred_t *c, jval_t *row, qerr_t *e) {
         return;
     }
     char *auth = bearer(fresh.access);
-    free(fresh.name);
-    free(fresh.access);
-    free(fresh.refresh);
-    free(fresh.verifier);
+    login_free(&fresh);
     const char *hdrs[5] = {
         auth,
         "anthropic-beta: oauth-2025-04-20",
@@ -419,12 +425,7 @@ static void parse_codex(const char *body, jval_t *row, qerr_t *e) {
         else snprintf(label, sizeof(label), "%s", k == 0 ? "primary" : "secondary");
         double u = 0;
         bool has = pct_value(j_obj_get(w, "used_percent"), &u);
-        int64_t reset = reset_value(j_obj_get(w, "reset_at"));
-        double after = 0;
-        if (!reset && num_value(j_obj_get(w, "reset_after_seconds"), &after) && after > 0 && after < 1e9) {
-            reset = now + (int64_t)after * 1000;
-        }
-        window_put(wins, label, has, u, reset);
+        window_put(wins, label, has, u, window_reset(w, now));
     }
     const jval_t *sc = j_obj_get(j, "spend_control");
     const jval_t *il = j_obj_get(sc, "individual_limit");
@@ -436,12 +437,7 @@ static void parse_codex(const char *body, jval_t *row, qerr_t *e) {
             u = used / lim * 100.0;
             has = true;
         }
-        int64_t reset = reset_value(j_obj_get(il, "reset_at"));
-        double after = 0;
-        if (!reset && num_value(j_obj_get(il, "reset_after_seconds"), &after) && after > 0 && after < 1e9) {
-            reset = now + (int64_t)after * 1000;
-        }
-        window_put(wins, "spend", has, u, reset);
+        window_put(wins, "spend", has, u, window_reset(il, now));
         const jval_t *reached = j_obj_get(sc, "reached");
         bool hit = reached && reached->type == J_BOOL && reached->b;
         if (nums) {

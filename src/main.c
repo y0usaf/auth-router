@@ -203,6 +203,7 @@ static jval_t *router_call_ok(jval_t *req,
     if (ok) ok = resp_check_ok(resp, err, err_n);
     if (!ok) {
         j_free(resp);
+        fail(err);
         return NULL;
     }
     return resp;
@@ -231,6 +232,33 @@ static bool parse_route_spec(const char *arg, char *prov, size_t prov_n, char *m
     prov[plen] = '\0';
     snprintf(mod, mod_n, "%s", sep + 1);
     return true;
+}
+
+typedef struct {
+    const char *prefer;
+    const char *top;
+    const char *rot;
+    const char *only;
+    int64_t now_ms;
+    bool json;
+} route_opts_t;
+
+static bool parse_route_flag(const char *flag, const char *val, route_opts_t *o) {
+    if (strcmp(flag, "--prefer") == 0) o->prefer = val;
+    else if (strcmp(flag, "--top") == 0) o->top = val;
+    else if (strcmp(flag, "--rotate-from") == 0) o->rot = val;
+    else if (strcmp(flag, "--only") == 0) o->only = val;
+    else if (strcmp(flag, "--now-ms") == 0) str_to_i64(val, &o->now_ms);
+    else return false;
+    return true;
+}
+
+static void set_route_opts(jval_t *req, const route_opts_t *o) {
+    if (o->prefer[0]) j_obj_set(req, "prefer", j_str(o->prefer));
+    if (o->top[0]) j_obj_set(req, "top", j_str(o->top));
+    if (o->rot[0]) j_obj_set(req, "rotate_from", j_str(o->rot));
+    if (o->only[0]) j_obj_set(req, "only", j_str(o->only));
+    if (o->now_ms > 0) j_obj_set(req, "now_ms", j_int(o->now_ms));
 }
 
 static bool is_http_status_str(const char *s, int64_t *out) {
@@ -459,10 +487,7 @@ int main(int argc, char **argv) {
         }
         jval_t *req = new_req(strcmp(cmd, "status") == 0 ? "status" : "list");
         jval_t *resp = router_call_ok(req, sock_path, force_direct, err, sizeof(err));
-        if (!resp) {
-            fail(err);
-            return 1;
-        }
+        if (!resp) return 1;
         if (want_json) {
             print_json(resp);
         } else {
@@ -512,10 +537,7 @@ int main(int argc, char **argv) {
         j_obj_set(req, "name", j_str(name));
         j_obj_set(req, "key", j_str(key));
         jval_t *resp = router_call_ok(req, sock_path, force_direct, err, sizeof(err));
-        if (!resp) {
-            fail(err);
-            return 1;
-        }
+        if (!resp) return 1;
         printf("%s\t%s\tapi_key\tready\n", name, prov);
         j_free(resp);
         return 0;
@@ -529,10 +551,7 @@ int main(int argc, char **argv) {
         jval_t *req = new_req("remove");
         j_obj_set(req, "name", j_str(rest_v[0]));
         jval_t *resp = router_call_ok(req, sock_path, force_direct, err, sizeof(err));
-        if (!resp) {
-            fail(err);
-            return 1;
-        }
+        if (!resp) return 1;
         printf("removed %s\n", rest_v[0]);
         j_free(resp);
         return 0;
@@ -552,10 +571,7 @@ int main(int argc, char **argv) {
             j_obj_set(req, "names", arr);
         }
         jval_t *resp = router_call_ok(req, sock_path, force_direct, err, sizeof(err));
-        if (!resp) {
-            fail(err);
-            return 1;
-        }
+        if (!resp) return 1;
         j_free(resp);
         return 0;
     }
@@ -564,10 +580,7 @@ int main(int argc, char **argv) {
         jval_t *req = new_req("rotate");
         if (rest_c >= 1) j_obj_set(req, "provider", j_str(rest_v[0]));
         jval_t *resp = router_call_ok(req, sock_path, force_direct, err, sizeof(err));
-        if (!resp) {
-            fail(err);
-            return 1;
-        }
+        if (!resp) return 1;
         const char *rot = j_str_at(resp, "rotated");
         if (rot[0]) printf("rotated %s\n", rot);
         j_free(resp);
@@ -603,10 +616,7 @@ int main(int argc, char **argv) {
         j_obj_set(req, "status", j_int(status));
         if (reason[0]) j_obj_set(req, "reason", j_str(reason));
         jval_t *resp = router_call_ok(req, sock_path, force_direct, err, sizeof(err));
-        if (!resp) {
-            fail(err);
-            return 1;
-        }
+        if (!resp) return 1;
         print_json(resp);
         j_free(resp);
         return 0;
@@ -615,21 +625,17 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "token") == 0) {
         const char *prov = NULL;
         const char *model = "";
-        const char *prefer = "";
-        const char *top = "";
-        const char *rot = "";
-        const char *only = "";
-        int64_t now_override = 0;
-        bool want_json = false;
+        route_opts_t o = {"", "", "", "", 0, false};
         for (int i = 0; i < rest_c; i++) {
-            if (strcmp(rest_v[i], "--prefer") == 0 && i + 1 < rest_c) prefer = rest_v[++i];
-            else if (strcmp(rest_v[i], "--top") == 0 && i + 1 < rest_c) top = rest_v[++i];
-            else if (strcmp(rest_v[i], "--rotate-from") == 0 && i + 1 < rest_c) rot = rest_v[++i];
-            else if (strcmp(rest_v[i], "--only") == 0 && i + 1 < rest_c) only = rest_v[++i];
-            else if (strcmp(rest_v[i], "--now-ms") == 0 && i + 1 < rest_c) str_to_i64(rest_v[++i], &now_override);
-            else if (strcmp(rest_v[i], "--json") == 0) want_json = true;
-            else if (!prov) prov = rest_v[i];
-            else if (!model[0]) model = rest_v[i];
+            if (rest_v[i][0] == '-' && i + 1 < rest_c && parse_route_flag(rest_v[i], rest_v[i + 1], &o)) {
+                i++;
+            } else if (strcmp(rest_v[i], "--json") == 0) {
+                o.json = true;
+            } else if (!prov) {
+                prov = rest_v[i];
+            } else if (!model[0]) {
+                model = rest_v[i];
+            }
         }
         if (!prov) {
             fail("usage: auth-router token <provider> [model]");
@@ -638,20 +644,13 @@ int main(int argc, char **argv) {
         jval_t *req = new_req("token");
         j_obj_set(req, "provider", j_str(prov));
         j_obj_set(req, "model", j_str(model));
-        if (prefer[0]) j_obj_set(req, "prefer", j_str(prefer));
-        if (top[0]) j_obj_set(req, "top", j_str(top));
-        if (rot[0]) j_obj_set(req, "rotate_from", j_str(rot));
-        if (only[0]) j_obj_set(req, "only", j_str(only));
-        if (now_override > 0) j_obj_set(req, "now_ms", j_int(now_override));
+        set_route_opts(req, &o);
 
         jval_t *resp = router_call_ok(req, sock_path, force_direct, err, sizeof(err));
-        if (!resp) {
-            fail(err);
-            return 1;
-        }
+        if (!resp) return 1;
         int64_t status = 404;
         j_int_at(resp, "http_status", &status);
-        if (want_json) {
+        if (o.json) {
             print_json(resp);
         } else if (status == 200) {
             const char *tok = j_str_at(resp, "access");
@@ -670,23 +669,17 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "route") == 0) {
         jval_t *rarr = j_arr();
         const char *excl = "";
-        const char *prefer = "";
-        const char *top = "";
-        const char *rot = "";
-        const char *only = "";
-        int64_t now_override = 0;
-        bool want_json = false;
+        route_opts_t o = {"", "", "", "", 0, false};
         int64_t rank = 0;
 
         for (int i = 0; i < rest_c; i++) {
-            if (strcmp(rest_v[i], "--exclude-provider") == 0 && i + 1 < rest_c) excl = rest_v[++i];
-            else if (strcmp(rest_v[i], "--prefer") == 0 && i + 1 < rest_c) prefer = rest_v[++i];
-            else if (strcmp(rest_v[i], "--top") == 0 && i + 1 < rest_c) top = rest_v[++i];
-            else if (strcmp(rest_v[i], "--rotate-from") == 0 && i + 1 < rest_c) rot = rest_v[++i];
-            else if (strcmp(rest_v[i], "--only") == 0 && i + 1 < rest_c) only = rest_v[++i];
-            else if (strcmp(rest_v[i], "--now-ms") == 0 && i + 1 < rest_c) str_to_i64(rest_v[++i], &now_override);
-            else if (strcmp(rest_v[i], "--json") == 0) want_json = true;
-            else {
+            if (strcmp(rest_v[i], "--exclude-provider") == 0 && i + 1 < rest_c) {
+                excl = rest_v[++i];
+            } else if (rest_v[i][0] == '-' && i + 1 < rest_c && parse_route_flag(rest_v[i], rest_v[i + 1], &o)) {
+                i++;
+            } else if (strcmp(rest_v[i], "--json") == 0) {
+                o.json = true;
+            } else {
                 char p[128], m[128];
                 if (!parse_route_spec(rest_v[i], p, sizeof(p), m, sizeof(m))) {
                     j_free(rarr);
@@ -709,20 +702,13 @@ int main(int argc, char **argv) {
         jval_t *req = new_req("route");
         j_obj_set(req, "routes", rarr);
         if (excl[0]) j_obj_set(req, "exclude_provider", j_str(excl));
-        if (prefer[0]) j_obj_set(req, "prefer", j_str(prefer));
-        if (top[0]) j_obj_set(req, "top", j_str(top));
-        if (rot[0]) j_obj_set(req, "rotate_from", j_str(rot));
-        if (only[0]) j_obj_set(req, "only", j_str(only));
-        if (now_override > 0) j_obj_set(req, "now_ms", j_int(now_override));
+        set_route_opts(req, &o);
 
         jval_t *resp = router_call_ok(req, sock_path, force_direct, err, sizeof(err));
-        if (!resp) {
-            fail(err);
-            return 1;
-        }
+        if (!resp) return 1;
         int64_t status = 404;
         j_int_at(resp, "http_status", &status);
-        if (want_json) {
+        if (o.json) {
             print_json(resp);
         } else if (status == 200) {
             bool fb = j_obj_get(resp, "is_fallback") && j_obj_get(resp, "is_fallback")->b;

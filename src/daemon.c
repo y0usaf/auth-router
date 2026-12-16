@@ -151,10 +151,7 @@ static bool fill_cred_secret(const cred_t *c, jval_t *out, bool refresh_sync, ch
             }
             j_obj_set(out, "access", j_str(fresh.access));
             j_obj_set(out, "expires", j_int(fresh.expires));
-            free(fresh.name);
-            free(fresh.access);
-            free(fresh.refresh);
-            free(fresh.verifier);
+            login_free(&fresh);
         } else {
             j_obj_set(out, "access", j_str(found->access));
             j_obj_set(out, "expires", j_int(found->expires));
@@ -442,24 +439,15 @@ static bool eval_route_plan(const jval_t *req,
     size_t route_cnt = 0;
     if (!parse_routes_from_req(req, &routes, &route_cnt, err, err_n)) return false;
 
-    cred_list_t ordered_creds;
-    hold_list_t holds;
-    unavail_list_t unavail;
+    bool ok = false;
+    cred_list_t ordered_creds = {0};
+    hold_list_t holds = {0};
+    unavail_list_t unavail = {0};
 
-    if (!auth_routable_credentials(&ordered_creds, err, err_n)) {
-        free(routes);
-        return false;
-    }
-    if (!auth_holds(&holds, err, err_n)) {
-        cred_list_free(&ordered_creds);
-        free(routes);
-        return false;
-    }
-    if (!auth_models(&unavail, err, err_n)) {
-        hold_list_free(&holds);
-        cred_list_free(&ordered_creds);
-        free(routes);
-        return false;
+    if (!auth_routable_credentials(&ordered_creds, err, err_n) ||
+        !auth_holds(&holds, err, err_n) ||
+        !auth_models(&unavail, err, err_n)) {
+        goto done;
     }
 
     int64_t now = now_ms();
@@ -480,7 +468,6 @@ static bool eval_route_plan(const jval_t *req,
     rr.holds = &holds;
     rr.unavail = &unavail;
 
-    bool ok;
     if (strchr(rr.only_id, ',')) {
         char order[1024];
         if (strcmp(j_str_at(req, "op"), "token") != 0) {
@@ -543,6 +530,7 @@ static bool eval_route_plan(const jval_t *req,
         }
     }
 
+done:
     unavail_list_free(&unavail);
     hold_list_free(&holds);
     cred_list_free(&ordered_creds);
@@ -608,6 +596,13 @@ static jval_t *build_route_response(const policy_res_t *pres, const cred_t *cred
     return res;
 }
 
+static void free_headers(kv_t *hdrs, size_t hcnt) {
+    for (size_t j = 0; j < hcnt; j++) {
+        free(hdrs[j].k);
+        free(hdrs[j].v);
+    }
+}
+
 typedef struct {
     const char *op;
     const jval_t *req;
@@ -637,39 +632,35 @@ static bool order_set_cb(const str_list_t *cur, str_list_t *next, void *ctx, cha
         str_list_push(&known, all.items[i].name);
     }
     cred_list_free(&all);
+    bool ok = false;
 
     if (strcmp(c->op, "top") == 0) {
         const char *n = j_str_at(c->req, "name");
         if (!n[0] || strchr(n, '\n') || strchr(n, '\r') || !str_list_has(&known, n)) {
-            str_list_free(&known);
             snprintf(err, err_n, "top requires a known credential name");
-            return false;
+            goto done;
         }
         str_list_push(next, n);
     } else {
         jval_t *names_arr = j_obj_get(c->req, "names");
         if (!names_arr || names_arr->type != J_ARR || names_arr->arr_len == 0) {
-            str_list_free(&known);
             snprintf(err, err_n, "order requires names array");
-            return false;
+            goto done;
         }
         for (size_t i = 0; i < names_arr->arr_len; i++) {
             const jval_t *item = names_arr->arr[i];
             if (!item || item->type != J_STR || !item->s[0] ||
                 strchr(item->s, '\n') || strchr(item->s, '\r')) {
-                str_list_free(&known);
                 snprintf(err, err_n, "order contains invalid credential name");
-                return false;
+                goto done;
             }
             if (!str_list_has(&known, item->s)) {
                 snprintf(err, err_n, "unknown credential name: %s", item->s);
-                str_list_free(&known);
-                return false;
+                goto done;
             }
             if (str_list_has(next, item->s)) {
                 snprintf(err, err_n, "duplicate credential name: %s", item->s);
-                str_list_free(&known);
-                return false;
+                goto done;
             }
             str_list_push(next, item->s);
         }
@@ -679,8 +670,10 @@ static bool order_set_cb(const str_list_t *cur, str_list_t *next, void *ctx, cha
             str_list_push(next, cur->items[i]);
         }
     }
+    ok = true;
+done:
     str_list_free(&known);
-    return true;
+    return ok;
 }
 
 static bool order_rotate_cb(const str_list_t *cur, str_list_t *next, void *ctx, char *err, size_t err_n) {
@@ -801,12 +794,12 @@ static jval_t *exec_non_route_op(const jval_t *req, int64_t started_ms, bool bg_
             for (size_t i = 0; i < harr->arr_len; i++) {
                 jval_t *it = harr->arr[i];
                 if (!it || it->type != J_STR) {
-                    for (size_t j = 0; j < hcnt; j++) { free(hdrs[j].k); free(hdrs[j].v); }
+                    free_headers(hdrs, hcnt);
                     return make_err("header entry must be a string");
                 }
                 size_t slen = strlen(it->s);
                 if (slen > 2048) {
-                    for (size_t j = 0; j < hcnt; j++) { free(hdrs[j].k); free(hdrs[j].v); }
+                    free_headers(hdrs, hcnt);
                     return make_err("header entry too long");
                 }
                 const char *eq = strchr(it->s, '=');
@@ -817,7 +810,7 @@ static jval_t *exec_non_route_op(const jval_t *req, int64_t started_ms, bool bg_
                 if (!kbuf || !vbuf) {
                     free(kbuf);
                     free(vbuf);
-                    for (size_t j = 0; j < hcnt; j++) { free(hdrs[j].k); free(hdrs[j].v); }
+                    free_headers(hdrs, hcnt);
                     return make_err("out of memory");
                 }
                 for (size_t k = 0; k < klen; k++) {
@@ -834,10 +827,7 @@ static jval_t *exec_non_route_op(const jval_t *req, int64_t started_ms, bool bg_
 
         bool limited = false;
         bool ok = auth_limit(resolved_id, model, (int)status, hdrs, hcnt, cooldown_ms, &limited, err, sizeof(err));
-        for (size_t j = 0; j < hcnt; j++) {
-            free(hdrs[j].k);
-            free(hdrs[j].v);
-        }
+        free_headers(hdrs, hcnt);
         if (!ok) return make_err(err);
 
         bool missing = false;
@@ -1155,10 +1145,7 @@ static int start_refresh_job(refresh_job_t *jobs, const char *kind, const char *
                         j_obj_set(out, "ok", j_bool(true));
                         j_obj_set(out, "access", j_str(fresh.access));
                         j_obj_set(out, "expires", j_int(fresh.expires));
-                        free(fresh.name);
-                        free(fresh.access);
-                        free(fresh.refresh);
-                        free(fresh.verifier);
+                        login_free(&fresh);
                         ok = true;
                     }
                 }

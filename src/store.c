@@ -9,13 +9,16 @@
 #include <string.h>
 #include <sys/stat.h>
 
+void login_free(login_t *l) {
+    free(l->name);
+    free(l->access);
+    free(l->refresh);
+    free(l->verifier);
+    memset(l, 0, sizeof(*l));
+}
+
 void login_list_free(login_list_t *l) {
-    for (size_t i = 0; i < l->len; i++) {
-        free(l->items[i].name);
-        free(l->items[i].access);
-        free(l->items[i].refresh);
-        free(l->items[i].verifier);
-    }
+    for (size_t i = 0; i < l->len; i++) login_free(&l->items[i]);
     free(l->items);
     memset(l, 0, sizeof(*l));
 }
@@ -214,6 +217,24 @@ static bool state_write_text(const char *rel, const char *data, size_t len, char
     return true;
 }
 
+static bool state_lock(const char *rel, int *fd, char *err, size_t err_n) {
+    char lock_path[1088];
+    state_path(rel, lock_path, sizeof(lock_path));
+    return file_lock(lock_path, fd, err, err_n);
+}
+
+static int split_tabs(char *p, int max, char **fields) {
+    int fc = 0;
+    for (;;) {
+        if (fc < max) fields[fc++] = p;
+        char *tab = strchr(p, '\t');
+        if (!tab) break;
+        *tab = '\0';
+        p = tab + 1;
+    }
+    return fc;
+}
+
 bool auth_load(login_list_t *out, char *err, size_t err_n) {
     memset(out, 0, sizeof(*out));
     char *text = NULL;
@@ -224,16 +245,7 @@ bool auth_load(login_list_t *out, char *err, size_t err_n) {
         if (nl) *nl = '\0';
         if (*p) {
             char *fields[8];
-            int fc = 0;
-            char *q = p;
-            for (;;) {
-                if (fc < 8) fields[fc++] = q;
-                char *tab = strchr(q, '\t');
-                if (!tab) break;
-                *tab = '\0';
-                q = tab + 1;
-            }
-            if (fc != 6) {
+            if (split_tabs(p, 8, fields) != 6) {
                 free(text);
                 login_list_free(out);
                 snprintf(err, err_n, "/logins: a row does not have 6 tab-separated fields");
@@ -275,10 +287,8 @@ bool auth_save(const login_list_t *list, char *err, size_t err_n) {
 }
 
 static bool auth_mutate_logins(const char *name, const login_t *add, char *err, size_t err_n) {
-    char lock_path[1024];
-    state_path("/logins.lock", lock_path, sizeof(lock_path));
     int fd = -1;
-    if (!file_lock(lock_path, &fd, err, err_n)) return false;
+    if (!state_lock("/logins.lock", &fd, err, err_n)) return false;
     login_list_t cur = {0};
     bool ok = auth_load(&cur, err, err_n);
     if (ok) {
@@ -306,13 +316,7 @@ bool auth_remove_login(const char *name, char *err, size_t err_n) {
 bool auth_is_login(const char *name, bool *out, char *err, size_t err_n) {
     login_list_t cur = {0};
     if (!auth_load(&cur, err, err_n)) return false;
-    *out = false;
-    for (size_t i = 0; i < cur.len; i++) {
-        if (strcmp(cur.items[i].name, name) == 0) {
-            *out = true;
-            break;
-        }
-    }
+    *out = login_find(&cur, name) != NULL;
     login_list_free(&cur);
     return true;
 }
@@ -361,20 +365,16 @@ static bool auth_write_names_unlocked(const str_list_t *names, char *err, size_t
 }
 
 bool auth_write_names(const str_list_t *names, char *err, size_t err_n) {
-    char lock_path[1024];
-    state_path("/order.lock", lock_path, sizeof(lock_path));
     int fd = -1;
-    if (!file_lock(lock_path, &fd, err, err_n)) return false;
+    if (!state_lock("/order.lock", &fd, err, err_n)) return false;
     bool ok = auth_write_names_unlocked(names, err, err_n);
     file_unlock(fd);
     return ok;
 }
 
 bool auth_order_update(auth_order_fn fn, void *ctx, char *err, size_t err_n) {
-    char lock_path[1024];
-    state_path("/order.lock", lock_path, sizeof(lock_path));
     int fd = -1;
-    if (!file_lock(lock_path, &fd, err, err_n)) return false;
+    if (!state_lock("/order.lock", &fd, err, err_n)) return false;
     str_list_t cur = {0};
     str_list_t next = {0};
     bool ok = auth_names(&cur, err, err_n);
@@ -589,15 +589,7 @@ bool auth_holds(hold_list_t *out, char *err, size_t err_n) {
         if (nl) *nl = '\0';
         if (*p) {
             char *fields[6];
-            int fc = 0;
-            char *q = p;
-            for (;;) {
-                if (fc < 6) fields[fc++] = q;
-                char *tab = strchr(q, '\t');
-                if (!tab) break;
-                *tab = '\0';
-                q = tab + 1;
-            }
+            int fc = split_tabs(p, 6, fields);
             int64_t u = 0;
             if (fc == 4 && str_to_i64(fields[2], &u)) {
                 hold_list_push(out, fields[0], fields[1], u, strcmp(fields[3], "reset") == 0, strcmp(fields[3], "disabled") == 0);
@@ -626,10 +618,8 @@ static bool write_holds(const hold_list_t *holds, char *err, size_t err_n) {
 }
 
 static bool record_hold(const char *id, const char *model, int64_t now, int64_t until, bool has_reset, bool disabled, char *err, size_t err_n) {
-    char lock_path[1024];
-    state_path("/logins.lock", lock_path, sizeof(lock_path));
     int fd = -1;
-    if (!file_lock(lock_path, &fd, err, err_n)) return false;
+    if (!state_lock("/logins.lock", &fd, err, err_n)) return false;
     hold_list_t cur = {0};
     bool ok = auth_holds(&cur, err, err_n);
     if (ok) {
@@ -733,11 +723,8 @@ bool auth_models(unavail_list_t *out, char *err, size_t err_n) {
         char *nl = strchr(p, '\n');
         if (nl) *nl = '\0';
         if (*p) {
-            char *tab = strchr(p, '\t');
-            if (tab && !strchr(tab + 1, '\t')) {
-                *tab = '\0';
-                unavail_list_push(out, p, tab + 1);
-            }
+            char *fields[4];
+            if (split_tabs(p, 4, fields) == 2) unavail_list_push(out, fields[0], fields[1]);
         }
         if (!nl) break;
         p = nl + 1;
@@ -759,10 +746,8 @@ bool auth_model_update(const char *id, const char *model, bool missing, char *er
         snprintf(err, err_n, "invalid model id");
         return false;
     }
-    char lock_path[1024];
-    state_path("/logins.lock", lock_path, sizeof(lock_path));
     int fd = -1;
-    if (!file_lock(lock_path, &fd, err, err_n)) return false;
+    if (!state_lock("/logins.lock", &fd, err, err_n)) return false;
     unavail_list_t cur = {0};
     bool ok = auth_models(&cur, err, err_n);
     if (ok) {
@@ -811,10 +796,8 @@ bool auth_model_missing(const char *id, const char *model, int status, const cha
 }
 
 bool auth_forget(const char *id, char *err, size_t err_n) {
-    char lock_path[1024];
-    state_path("/logins.lock", lock_path, sizeof(lock_path));
     int fd = -1;
-    if (!file_lock(lock_path, &fd, err, err_n)) return false;
+    if (!state_lock("/logins.lock", &fd, err, err_n)) return false;
     hold_list_t cur = {0};
     bool ok = auth_holds(&cur, err, err_n);
     if (ok) {
@@ -997,37 +980,32 @@ bool auth_credential_pick(const str_list_t *names, const cred_list_t *pool, cred
 static bool auth_credentials_load(bool signed_logins_only, cred_list_t *out, char *err, size_t err_n) {
     memset(out, 0, sizeof(*out));
     login_list_t logins = {0};
-    if (!auth_load(&logins, err, err_n)) return false;
     jval_t *ak = NULL;
-    if (!ak_read(&ak, err, err_n)) {
-        login_list_free(&logins);
-        return false;
-    }
     str_list_t names = {0};
-    if (!auth_names(&names, err, err_n)) {
-        login_list_free(&logins);
-        j_free(ak);
-        return false;
-    }
     cred_list_t pool = {0};
-    for (size_t i = 0; i < logins.len; i++) {
-        if (signed_logins_only && !logins.items[i].access[0]) continue;
-        char id[256];
-        auth_id_for_login(logins.items[i].name, id, sizeof(id));
-        cred_list_push(&pool, logins.items[i].name, "anthropic", id, "login", true);
-    }
-    for (size_t i = 0; i < ak->obj_len; i++) {
-        const char *name = ak->obj[i].key;
-        const jval_t *entry = ak->obj[i].val;
-        const char *kind = j_str_at(entry, "type");
-        if (strcmp(kind, "api_key") == 0 || strcmp(kind, "oauth") == 0 || strcmp(kind, "acp") == 0) {
-            const char *prov = ak_provider(name, entry);
+    bool ok = auth_load(&logins, err, err_n);
+    if (ok) ok = ak_read(&ak, err, err_n);
+    if (ok) ok = auth_names(&names, err, err_n);
+    if (ok) {
+        for (size_t i = 0; i < logins.len; i++) {
+            if (signed_logins_only && !logins.items[i].access[0]) continue;
             char id[256];
-            auth_credential_id(prov, name, id, sizeof(id));
-            cred_list_push(&pool, name, prov, id, kind, strcmp(kind, "acp") != 0 || acp_signed(name));
+            auth_id_for_login(logins.items[i].name, id, sizeof(id));
+            cred_list_push(&pool, logins.items[i].name, "anthropic", id, "login", true);
         }
+        for (size_t i = 0; i < ak->obj_len; i++) {
+            const char *name = ak->obj[i].key;
+            const jval_t *entry = ak->obj[i].val;
+            const char *kind = j_str_at(entry, "type");
+            if (strcmp(kind, "api_key") == 0 || strcmp(kind, "oauth") == 0 || strcmp(kind, "acp") == 0) {
+                const char *prov = ak_provider(name, entry);
+                char id[256];
+                auth_credential_id(prov, name, id, sizeof(id));
+                cred_list_push(&pool, name, prov, id, kind, strcmp(kind, "acp") != 0 || acp_signed(name));
+            }
+        }
+        ok = auth_credential_pick(&names, &pool, out, err, err_n);
     }
-    bool ok = auth_credential_pick(&names, &pool, out, err, err_n);
     cred_list_free(&pool);
     str_list_free(&names);
     j_free(ak);
@@ -1073,10 +1051,15 @@ bool acp_is(const char *name, const jval_t *entry) {
            strcmp(ak_provider(name, entry), ACP_PROVIDER) == 0;
 }
 
-static jval_t *acp_marker(const char *name) {
-    char dir[1024], path[1100];
+static void acp_marker_path(const char *name, char *path, size_t n) {
+    char dir[1024];
     acp_dir(name, dir, sizeof(dir));
-    snprintf(path, sizeof(path), "%s/crest-login.json", dir);
+    snprintf(path, n, "%s/crest-login.json", dir);
+}
+
+static jval_t *acp_marker(const char *name) {
+    char path[1100];
+    acp_marker_path(name, path, sizeof(path));
     char *text = NULL;
     if (!file_read(path, &text, NULL, NULL)) return NULL;
     jval_t *j = j_parse(text);
@@ -1150,10 +1133,9 @@ bool acp_add(const char *name, char *err, size_t err_n) {
         return false;
     }
     char marker[1100];
-    snprintf(marker, sizeof(marker), "%s/crest-login.json", dir);
+    acp_marker_path(name, marker, sizeof(marker));
     char *existing = NULL;
-    bool nf = false;
-    if (!file_read(marker, &existing, NULL, &nf)) {
+    if (!file_read(marker, &existing, NULL, NULL)) {
         const char *init = "{\"version\":2}\n";
         if (!file_write_0600(marker, init, strlen(init))) {
             snprintf(err, err_n, "%s: %s", marker, strerror(errno));
@@ -1208,9 +1190,8 @@ bool acp_confirm(const char *name, const char *email, char *err, size_t err_n) {
     j_emit(m, &sb);
     sb_putc(&sb, '\n');
     j_free(m);
-    char dir[1024], marker[1100];
-    acp_dir(name, dir, sizeof(dir));
-    snprintf(marker, sizeof(marker), "%s/crest-login.json", dir);
+    char marker[1100];
+    acp_marker_path(name, marker, sizeof(marker));
     bool ok = file_write_0600(marker, sb.data, sb.len);
     sb_free(&sb);
     if (!ok) {

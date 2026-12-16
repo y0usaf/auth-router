@@ -312,7 +312,6 @@ bool auth_fresh(const login_t *l, login_t *out, char *err, size_t err_n) {
         goto done;
     }
 
-    memset(&cur, 0, sizeof(cur));
     ok = auth_load(&cur, err, err_n);
     if (ok) {
         login_t *found = (login_t *)login_find(&cur, l->name);
@@ -772,6 +771,12 @@ static bool cursor_flow_start(const char *name, oa_dev_t *out, char *err, size_t
     return ok;
 }
 
+static void cursor_flow_drop(jval_t *flows, const char *name, char *err, size_t err_n) {
+    j_obj_del(flows, name);
+    flows_write(flows, err, err_n);
+    j_free(flows);
+}
+
 static int cursor_flow_poll(jval_t *flows, jval_t *f, const char *name, int64_t *delay_out, char *err, size_t err_n) {
     char uuid[64], verifier[160];
     snprintf(uuid, sizeof(uuid), "%s", j_str_at(f, "code"));
@@ -781,9 +786,7 @@ static int cursor_flow_poll(jval_t *flows, jval_t *f, const char *name, int64_t 
     j_int_at(f, "attempts", &attempts);
     j_int_at(f, "errors", &errors);
     if (attempts >= CURSOR_POLL_MAX_ATTEMPTS) {
-        j_obj_del(flows, name);
-        flows_write(flows, err, err_n);
-        j_free(flows);
+        cursor_flow_drop(flows, name, err, err_n);
         snprintf(err, err_n, "Cursor sign-in for %s timed out", name);
         return -1;
     }
@@ -825,17 +828,13 @@ static int cursor_flow_poll(jval_t *flows, jval_t *f, const char *name, int64_t 
             j_free(j);
             bool saved = oa_save_named("cursor", name, &tok, err, err_n);
             oa_tok_free(&tok);
-            j_obj_del(flows, name);
-            flows_write(flows, err, err_n);
-            j_free(flows);
+            cursor_flow_drop(flows, name, err, err_n);
             return saved ? 1 : -1;
         }
         j_free(j);
         errors++;
         if (errors >= CURSOR_POLL_MAX_ERRORS) {
-            j_obj_del(flows, name);
-            flows_write(flows, err, err_n);
-            j_free(flows);
+            cursor_flow_drop(flows, name, err, err_n);
             snprintf(err, err_n, "too many consecutive errors during Cursor sign-in polling (last: %s)", herr);
             return -1;
         }

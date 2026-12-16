@@ -397,23 +397,21 @@ bool parse_duration_ms(const char *s, int64_t *out) {
     return true;
 }
 
+static bool env_state_dir(const char *name, char *out, size_t n) {
+    const char *env = getenv(name);
+    if (!env || !*env) return false;
+    snprintf(out, n, "%s", env);
+    str_trim(out);
+    return *out != '\0';
+}
+
 const char *state_dir(char *out, size_t n) {
     if (g_state_dir_override[0]) {
         snprintf(out, n, "%s", g_state_dir_override);
         return out;
     }
-    const char *env = getenv("AUTH_ROUTER_STATE_DIR");
-    if (env && *env) {
-        snprintf(out, n, "%s", env);
-        str_trim(out);
-        if (*out) return out;
-    }
-    env = getenv("CREST_AUTH_HOME");
-    if (env && *env) {
-        snprintf(out, n, "%s", env);
-        str_trim(out);
-        if (*out) return out;
-    }
+    if (env_state_dir("AUTH_ROUTER_STATE_DIR", out, n)) return out;
+    if (env_state_dir("CREST_AUTH_HOME", out, n)) return out;
     const char *xdg = getenv("XDG_STATE_HOME");
     if (xdg && *xdg) {
         char tmp[1024];
