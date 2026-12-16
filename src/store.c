@@ -628,6 +628,9 @@ static bool record_hold(const char *id, const char *model, int64_t now, int64_t 
         for (size_t i = 0; i < cur.len; i++) {
             if (cur.items[i].until > now) {
                 hold_list_push(&active, cur.items[i].id, cur.items[i].model, cur.items[i].until, cur.items[i].reset, cur.items[i].disabled);
+                if (!disabled && cur.items[i].disabled && strcmp(cur.items[i].id, id) == 0 && strcmp(cur.items[i].model, model) == 0) {
+                    keep_existing = true;
+                }
                 if (!has_reset && (!disabled || cur.items[i].disabled) && strcmp(cur.items[i].id, id) == 0 && strcmp(cur.items[i].model, model) == 0 && cur.items[i].until > until) {
                     keep_existing = true;
                 }
