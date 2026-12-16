@@ -664,6 +664,7 @@ bool auth_limit(const char *id, const char *model, int status, const kv_t *heade
     int64_t now = now_ms();
     int64_t until = now + cooldown_ms;
     bool has_reset = auth_reset(headers, hcnt, now, &until);
+    if (until > now + AUTH_MAX_COOLDOWN_MS) until = now + AUTH_MAX_COOLDOWN_MS;
     bool ok = record_hold(id, model ? model : "", now, until, has_reset, false, err, err_n);
     if (ok) *limited_out = true;
     return ok;

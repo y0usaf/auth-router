@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include "daemon.h"
 #include "oauth.h"
@@ -48,7 +48,7 @@ void daemon_default_socket(char *out, size_t n) {
         snprintf(out, n, "%s/auth-router.sock", xdg);
         return;
     }
-    snprintf(out, n, "/tmp/auth-router-%ld.sock", (long)getuid());
+    snprintf(out, n, "/tmp/auth-router-%ld/auth-router.sock", (long)getuid());
 }
 
 static jval_t *make_err(const char *msg) {
@@ -434,6 +434,9 @@ static bool eval_route_plan(const jval_t *req,
                             size_t err_n) {
     *has_cred_out = false;
     memset(selected_cred_out, 0, sizeof(*selected_cred_out));
+    memset(pres_out, 0, sizeof(*pres_out));
+    pres_out->route_rank = -1;
+    pres_out->http_status = 404;
 
     route_cand_t *routes = NULL;
     size_t route_cnt = 0;
@@ -1312,6 +1315,38 @@ static void trigger_bg_refreshes(refresh_job_t *jobs, int64_t lead_ms) {
     }
 }
 
+static bool is_default_socket_path(const char *path) {
+    char def[512];
+    snprintf(def, sizeof(def), "/tmp/auth-router-%ld/auth-router.sock", (long)getuid());
+    return strcmp(path, def) == 0;
+}
+
+static bool secure_socket_dir(const char *dir, char *err, size_t err_n) {
+    struct stat st;
+    if (lstat(dir, &st) != 0) {
+        if (errno != ENOENT) {
+            snprintf(err, err_n, "%s: %s", dir, strerror(errno));
+            return false;
+        }
+        mode_t old = umask(0077);
+        int r = mkdir(dir, 0700);
+        umask(old);
+        if (r != 0 && errno != EEXIST) {
+            snprintf(err, err_n, "mkdir %s: %s", dir, strerror(errno));
+            return false;
+        }
+        if (lstat(dir, &st) != 0) {
+            snprintf(err, err_n, "%s: %s", dir, strerror(errno));
+            return false;
+        }
+    }
+    if (!S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 0777) != 0700) {
+        snprintf(err, err_n, "unsafe socket directory: %s", dir);
+        return false;
+    }
+    return true;
+}
+
 static int open_unix_listener(const char *path, mode_t sock_mode, char *err, size_t err_n) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
@@ -1330,7 +1365,11 @@ static int open_unix_listener(const char *path, mode_t sock_mode, char *err, siz
     char *slash = strrchr(dir, '/');
     if (slash && slash != dir) {
         *slash = '\0';
-        ensure_dir(dir, dir_mode);
+        if (is_default_socket_path(path)) {
+            if (!secure_socket_dir(dir, err, err_n)) return -1;
+        } else {
+            ensure_dir(dir, dir_mode);
+        }
     }
 
     struct stat st;
@@ -1853,6 +1892,14 @@ daemon_rpc_status_t daemon_rpc(const char *sock_path,
             return DAEMON_RPC_UNAVAILABLE;
         }
         snprintf(err, err_n, "connect %s: %s", sock_path, strerror(e));
+        return DAEMON_RPC_ERR;
+    }
+
+    struct ucred peer;
+    socklen_t peer_len = sizeof(peer);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 || peer_len != sizeof(peer) || peer.uid != getuid()) {
+        snprintf(err, err_n, "untrusted daemon socket: %s", sock_path);
+        close(fd);
         return DAEMON_RPC_ERR;
     }
 
