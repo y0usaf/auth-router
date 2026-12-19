@@ -22,7 +22,7 @@ void oa_tok_free(oa_tok_t *t) {
 
 static const char *KNOWN_IDS[] = {
     "openai-codex", "xai", "kimi-coding", "github-copilot", "openrouter", "meta",
-    "qwen-oauth", "nous", "minimax", "openai", "google-gemini-cli", "google-antigravity", "cursor", NULL
+    "qwen-oauth", "nous", "minimax", "openai", "google-gemini-cli", "google-antigravity", "cursor", "stencil", NULL
 };
 
 #define CURSOR_CLIENT_ID "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB"
@@ -47,6 +47,7 @@ const char *oa_flow_kind(const char *id) {
         if (strcmp(DEVICE_IDS[i], id) == 0) return "device";
     }
     if (strcmp(id, "cursor") == 0) return "poll";
+    if (strcmp(id, "stencil") == 0) return "browser";
     return "";
 }
 
@@ -472,8 +473,37 @@ bool oa_save_named(const char *provider, const char *name, const oa_tok_t *t, ch
     return ak_put(name, e, err, err_n);
 }
 
+int64_t oa_margin_ms(const char *provider) {
+    return (provider && strcmp(provider, "stencil") == 0) ? STENCIL_MARGIN_MS : 60000;
+}
+
 bool oa_fresh(const oa_tok_t *t, int64_t now) {
     return t->access && t->access[0] && (t->expires == 0 || (t->expires - 60000) > now);
+}
+
+static const char *stencil_client_id(void) {
+    return env_or("STENCIL_CLIENT_ID", "omp");
+}
+
+static void stencil_url(const char *path, sb_t *out) {
+    const char *base = env_or("STENCIL_AUTH_URL", "https://auth.stencil.so");
+    size_t n = strlen(base);
+    while (n > 0 && base[n - 1] == '/') n--;
+    sb_putn(out, base, n);
+    sb_puts(out, path);
+}
+
+static bool stencil_is_invalid_scope(int status, const char *body) {
+    if (status != 400 || !body || !*body) return false;
+    jval_t *ej = j_parse(body);
+    bool match = false;
+    if (ej && ej->type == J_OBJ) {
+        match = strcmp(j_str_at(ej, "error"), "invalid_scope") == 0;
+    } else {
+        match = strstr(body, "invalid_scope") != NULL;
+    }
+    j_free(ej);
+    return match;
 }
 
 static const char *device_url_for(const char *provider) {
@@ -606,12 +636,20 @@ bool oa_freshen_at(const char *name, const oa_tok_t *stored, int64_t at_ms, oa_t
     snprintf(prov_copy, sizeof(prov_copy), "%s", prov);
     j_free(entry);
 
+    bool is_stencil = strcmp(prov_copy, "stencil") == 0;
+    bool is_cursor = strcmp(prov_copy, "cursor") == 0;
+    sb_t turl_sb;
+    sb_init(&turl_sb);
     const char *turl = token_url_for(prov_copy);
+    if (is_stencil) {
+        stencil_url("/oauth/token", &turl_sb);
+        turl = turl_sb.data;
+    }
     if (!*turl) {
+        sb_free(&turl_sb);
         snprintf(err, err_n, "%s: token refresh URL not configured", prov_copy);
         goto done;
     }
-    bool is_cursor = strcmp(prov_copy, "cursor") == 0;
     sb_t form;
     sb_init(&form);
     if (is_cursor) {
@@ -621,6 +659,13 @@ bool oa_freshen_at(const char *name, const oa_tok_t *stored, int64_t at_ms, oa_t
         j_obj_set(pb, "refresh_token", j_str(cur.refresh));
         j_emit(pb, &form);
         j_free(pb);
+    } else if (is_stencil) {
+        sb_puts(&form, "grant_type=refresh_token&refresh_token=");
+        url_encode(cur.refresh, &form);
+        sb_puts(&form, "&client_id=");
+        url_encode(stencil_client_id(), &form);
+        sb_puts(&form, "&scope=");
+        url_encode(STENCIL_SCOPE, &form);
     } else {
         sb_puts(&form, "grant_type=refresh_token&client_id=");
         url_encode(client_id_for(prov_copy), &form);
@@ -635,7 +680,18 @@ bool oa_freshen_at(const char *name, const oa_tok_t *stored, int64_t at_ms, oa_t
     http_resp_t resp;
     char herr[256];
     bool got = http_request("POST", turl, form.data, hdrs, 2, 120000, &resp, herr, sizeof(herr));
+    if (got && is_stencil && stencil_is_invalid_scope(resp.status, resp.body)) {
+        http_resp_free(&resp);
+        sb_free(&form);
+        sb_init(&form);
+        sb_puts(&form, "grant_type=refresh_token&refresh_token=");
+        url_encode(cur.refresh, &form);
+        sb_puts(&form, "&client_id=");
+        url_encode(stencil_client_id(), &form);
+        got = http_request("POST", turl, form.data, hdrs, 2, 120000, &resp, herr, sizeof(herr));
+    }
     sb_free(&form);
+    sb_free(&turl_sb);
     if (!got) {
         snprintf(err, err_n, "%s refresh: %s", name, herr);
         goto done;
@@ -1007,7 +1063,269 @@ int oa_flow_poll(const char *name, int64_t *interval_out, char *err, size_t err_
     return ok ? 1 : -1;
 }
 
+static bool parse_loopback_redirect(const char *uri, char *host, size_t host_n, int *port, char *path, size_t path_n) {
+    if (!uri || strncmp(uri, "http://", 7) != 0) return false;
+    const char *p = uri + 7;
+    const char *slash = strchr(p, '/');
+    const char *end = slash ? slash : p + strlen(p);
+    const char *colon = memchr(p, ':', (size_t)(end - p));
+    if (!colon) return false;
+    size_t hlen = (size_t)(colon - p);
+    if (hlen == 0 || hlen >= host_n) return false;
+    memcpy(host, p, hlen);
+    host[hlen] = '\0';
+    char pbuf[16];
+    size_t plen = (size_t)(end - (colon + 1));
+    if (plen == 0 || plen >= sizeof(pbuf)) return false;
+    memcpy(pbuf, colon + 1, plen);
+    pbuf[plen] = '\0';
+    int64_t pv = 0;
+    if (!str_to_i64(pbuf, &pv) || pv < 0 || pv > 65535) return false;
+    *port = (int)pv;
+    snprintf(path, path_n, "%s", (slash && *slash) ? slash : "/");
+    return true;
+}
+
+static bool stencil_parse_callback(const char *heard, const char *expect_state, char *code_out, size_t code_n, char *err, size_t err_n) {
+    char buf[4096];
+    snprintf(buf, sizeof(buf), "%s", heard ? heard : "");
+    char *s = str_trim(buf);
+    if (!*s) {
+        snprintf(err, err_n, "stencil: callback had no authorization code");
+        return false;
+    }
+    char *q = strchr(s, '?');
+    if (q) s = q + 1;
+    char *hash = strchr(s, '#');
+    if (hash) *hash = '\0';
+    char ebuf[256];
+    if (query_get(s, "error", ebuf, sizeof(ebuf)) && ebuf[0]) {
+        char desc[256];
+        if (query_get(s, "error_description", desc, sizeof(desc)) && desc[0]) {
+            snprintf(err, err_n, "stencil: sign-in refused: %s (%s)", ebuf, desc);
+        } else {
+            snprintf(err, err_n, "stencil: sign-in refused: %s", ebuf);
+        }
+        return false;
+    }
+    if (!query_get(s, "code", code_out, code_n) || !code_out[0]) {
+        snprintf(err, err_n, "stencil: callback had no authorization code");
+        return false;
+    }
+    char state[256];
+    if (!query_get(s, "state", state, sizeof(state)) || !state[0]) {
+        snprintf(err, err_n, "stencil: callback missing OAuth state");
+        return false;
+    }
+    if (strcmp(state, expect_state) != 0) {
+        snprintf(err, err_n, "stencil: OAuth state mismatch");
+        return false;
+    }
+    return true;
+}
+
+static void stencil_fetch_userinfo(const char *access, jval_t *extra) {
+    if (!access || !*access || !extra) return;
+    sb_t url;
+    sb_init(&url);
+    stencil_url("/oauth/userinfo", &url);
+    sb_t auth;
+    sb_init(&auth);
+    sb_puts(&auth, "Authorization: Bearer ");
+    sb_puts(&auth, access);
+    const char *hdrs[2] = {auth.data, "Accept: application/json"};
+    http_resp_t resp;
+    char herr[256];
+    if (http_request("GET", url.data, NULL, hdrs, 2, 10000, &resp, herr, sizeof(herr))) {
+        if (resp.status == 200 && resp.body) {
+            jval_t *j = j_parse(resp.body);
+            if (j && j->type == J_OBJ) {
+                const char *email = j_str_at(j, "email");
+                const char *sub = j_str_at(j, "sub");
+                if (email[0]) j_obj_set(extra, "email", j_str(email));
+                if (sub[0]) j_obj_set(extra, "account_id", j_str(sub));
+            }
+            j_free(j);
+        }
+        http_resp_free(&resp);
+    }
+    sb_free(&auth);
+    sb_free(&url);
+    if (!j_str_at(extra, "account_id")[0]) {
+        jval_t *claims = jwt_claims(access);
+        if (claims && claims->type == J_OBJ) {
+            const char *sub = j_str_at(claims, "sub");
+            if (sub[0]) j_obj_set(extra, "account_id", j_str(sub));
+        }
+        j_free(claims);
+    }
+}
+
+static bool stencil_login_interactive(const char *name, char *err, size_t err_n) {
+    if (!auth_valid_name(name, err, err_n)) return false;
+    bool is_l = false;
+    if (!auth_is_login(name, &is_l, err, err_n)) return false;
+    if (is_l) {
+        snprintf(err, err_n, "a login already uses %s", name);
+        return false;
+    }
+    jval_t *existing = NULL;
+    if (!ak_get(name, &existing, err, err_n)) return false;
+    if (existing) {
+        bool same = strcmp(j_str_at(existing, "type"), "oauth") == 0 &&
+                    strcmp(ak_provider(name, existing), "stencil") == 0;
+        j_free(existing);
+        if (!same) {
+            snprintf(err, err_n, "a provider credential already uses %s", name);
+            return false;
+        }
+    }
+
+    uint8_t sb[16];
+    if (!random_bytes(sb, sizeof(sb))) {
+        snprintf(err, err_n, "stencil: no randomness available");
+        return false;
+    }
+    char state[33];
+    for (size_t i = 0; i < sizeof(sb); i++) {
+        snprintf(state + i * 2, 3, "%02x", sb[i]);
+    }
+    char verifier[64];
+    random_b64url(32, verifier);
+    uint8_t dig[32];
+    sha256_bytes((const uint8_t *)verifier, strlen(verifier), dig);
+    char challenge[64];
+    base64url_encode(dig, 32, challenge);
+
+    char host[64];
+    char cb_path[256];
+    int port = STENCIL_CALLBACK_PORT;
+    const char *redir_env = getenv("STENCIL_REDIRECT_URI");
+    bool has_env_redir = redir_env && redir_env[0];
+    if (has_env_redir) {
+        if (!parse_loopback_redirect(redir_env, host, sizeof(host), &port, cb_path, sizeof(cb_path))) {
+            snprintf(err, err_n, "stencil: invalid STENCIL_REDIRECT_URI: %s", redir_env);
+            return false;
+        }
+    } else {
+        snprintf(host, sizeof(host), "127.0.0.1");
+        snprintf(cb_path, sizeof(cb_path), "%s", STENCIL_CALLBACK_PATH);
+    }
+
+    int sock = -1, bound_port = 0;
+    char lerr[256];
+    if (!callback_open(host, port, &sock, &bound_port, lerr, sizeof(lerr))) {
+        if (has_env_redir || port == 0 ||
+            !callback_open(host, 0, &sock, &bound_port, lerr, sizeof(lerr))) {
+            snprintf(err, err_n, "stencil: %s", lerr);
+            return false;
+        }
+    }
+
+    char redirect[384];
+    if (has_env_redir && port != 0) {
+        snprintf(redirect, sizeof(redirect), "%s", redir_env);
+    } else {
+        snprintf(redirect, sizeof(redirect), "http://%s:%d%s", host, bound_port, cb_path);
+    }
+
+    const char *cid = stencil_client_id();
+    sb_t link;
+    sb_init(&link);
+    stencil_url("/oauth/authorize", &link);
+    sb_puts(&link, "?client_id=");
+    url_encode(cid, &link);
+    sb_puts(&link, "&response_type=code&redirect_uri=");
+    url_encode(redirect, &link);
+    sb_puts(&link, "&scope=");
+    url_encode(STENCIL_SCOPE, &link);
+    sb_puts(&link, "&code_challenge=");
+    url_encode(challenge, &link);
+    sb_puts(&link, "&code_challenge_method=S256&state=");
+    url_encode(state, &link);
+    printf("%s\n", link.data);
+    printf("Open the link to sign in to Stencil. If the browser is on another machine, paste the address it ends on here.\n");
+    fflush(stdout);
+    sb_free(&link);
+
+    char query[4096];
+    bool from_stdin = false, timed_out = false;
+    bool ok = callback_wait(sock, cb_path, AUTH_PAGE, AUTH_WAIT_MS, true,
+                            query, sizeof(query), &from_stdin, &timed_out, err, err_n);
+    close(sock);
+    if (!ok) return false;
+    if (timed_out) {
+        snprintf(err, err_n, "stencil: nothing arrived in %d minutes; run auth-router login stencil %s again",
+                 (int)(AUTH_WAIT_MS / 60000), name);
+        return false;
+    }
+
+    char code[512];
+    if (!stencil_parse_callback(query, state, code, sizeof(code), err, err_n)) {
+        return false;
+    }
+
+    sb_t turl;
+    sb_init(&turl);
+    stencil_url("/oauth/token", &turl);
+    sb_t form;
+    sb_init(&form);
+    sb_puts(&form, "grant_type=authorization_code&client_id=");
+    url_encode(cid, &form);
+    sb_puts(&form, "&code=");
+    url_encode(code, &form);
+    sb_puts(&form, "&redirect_uri=");
+    url_encode(redirect, &form);
+    sb_puts(&form, "&code_verifier=");
+    url_encode(verifier, &form);
+    const char *hdrs[2] = {
+        "Content-Type: application/x-www-form-urlencoded",
+        "Accept: application/json"
+    };
+    http_resp_t resp;
+    char herr[256];
+    ok = http_request("POST", turl.data, form.data, hdrs, 2, 120000, &resp, herr, sizeof(herr));
+    sb_free(&form);
+    sb_free(&turl);
+    if (!ok) {
+        snprintf(err, err_n, "stencil token exchange: %s", herr);
+        return false;
+    }
+    if (resp.status < 200 || resp.status > 299) {
+        snprintf(err, err_n, "stencil token exchange: HTTP %d: %s", resp.status, resp.body ? resp.body : "");
+        http_resp_free(&resp);
+        return false;
+    }
+    jval_t *j = j_parse(resp.body ? resp.body : "");
+    http_resp_free(&resp);
+    if (!j || j->type != J_OBJ) {
+        j_free(j);
+        snprintf(err, err_n, "stencil token exchange: invalid JSON response");
+        return false;
+    }
+    const char *acc = j_str_at(j, "access_token");
+    if (!*acc) {
+        j_free(j);
+        snprintf(err, err_n, "stencil token exchange: missing access_token");
+        return false;
+    }
+    oa_tok_t tok = {0};
+    tok.access = xstrdup(acc);
+    tok.refresh = xstrdup(j_str_at(j, "refresh_token"));
+    int64_t secs = 3600;
+    j_int_at(j, "expires_in", &secs);
+    tok.expires = now_ms() + secs * 1000;
+    tok.extra = j_obj();
+    j_free(j);
+
+    stencil_fetch_userinfo(tok.access, tok.extra);
+    ok = oa_save_named("stencil", name, &tok, err, err_n);
+    oa_tok_free(&tok);
+    return ok;
+}
+
 bool oa_login_named_interactive(const char *provider, const char *name, char *err, size_t err_n) {
+    if (strcmp(provider, "stencil") == 0) return stencil_login_interactive(name, err, err_n);
     const char *kind = oa_flow_kind(provider);
     if (strcmp(kind, "device") != 0 && strcmp(kind, "poll") != 0) {
         snprintf(err, err_n, "%s: interactive browser login not implemented in this build", provider);

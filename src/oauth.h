@@ -14,6 +14,10 @@
 #define AUTH_TOKEN_URL "https://platform.claude.com/v1/oauth/token"
 #define AUTH_AGENT "claude-cli/2.1.280"
 #define AUTH_MARGIN_MS (5 * 60 * 1000)
+#define STENCIL_MARGIN_MS (5 * 60 * 1000)
+#define STENCIL_CALLBACK_PORT 54547
+#define STENCIL_CALLBACK_PATH "/callback"
+#define STENCIL_SCOPE "openid profile email offline_access"
 #define AUTH_COOLDOWN_MS (60 * 1000)
 #define AUTH_WAIT_MS (5 * 60 * 1000)
 
@@ -46,6 +50,7 @@ bool auth_login_interactive(const char *name, char *err, size_t err_n);
 
 bool oa_load(const char *name, oa_tok_t *out, bool *found, char *err, size_t err_n);
 bool oa_save_named(const char *provider, const char *name, const oa_tok_t *t, char *err, size_t err_n);
+int64_t oa_margin_ms(const char *provider);
 bool oa_fresh(const oa_tok_t *t, int64_t now);
 bool oa_freshen_at(const char *name, const oa_tok_t *stored, int64_t at_ms, oa_tok_t *out, char *err, size_t err_n);
 

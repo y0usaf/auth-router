@@ -565,6 +565,137 @@ static void probe_vercel(const cred_t *c, jval_t *row, qerr_t *e) {
     j_free(j);
 }
 
+#if defined(__aarch64__)
+#define STENCIL_CLIENT_HEADER "X-Stencil-Client: omp/19.8.2 (linux-arm64)"
+#else
+#define STENCIL_CLIENT_HEADER "X-Stencil-Client: omp/19.8.2 (linux-x64)"
+#endif
+
+static void note_add(char *note, size_t note_n, const char *part) {
+    if (!part || !part[0]) return;
+    size_t l = strlen(note);
+    if (l + 1 >= note_n) return;
+    snprintf(note + l, note_n - l, "%s%s", l ? " · " : "", part);
+}
+
+static void parse_stencil(const char *body, jval_t *row, qerr_t *e) {
+    jval_t *j = j_parse(body);
+    if (!j || j->type != J_OBJ) {
+        snprintf(e->err, sizeof(e->err), "the usage response was not JSON");
+        j_free(j);
+        return;
+    }
+    const jval_t *wobj = j_obj_get(j, "windows");
+    const jval_t *plan = j_obj_get(j, "plan");
+    if ((!wobj || wobj->type != J_OBJ) && (!plan || plan->type != J_OBJ)) {
+        snprintf(e->err, sizeof(e->err), "the usage response had an unexpected shape");
+        j_free(j);
+        return;
+    }
+    jval_t *wins = j_arr();
+    bool exhausted = false;
+    static const char *const keys[2] = {"rolling5h", "weekly7d"};
+    static const char *const labels[2] = {"5h", "7d"};
+    if (wobj && wobj->type == J_OBJ) {
+        for (int k = 0; k < 2; k++) {
+            const jval_t *w = j_obj_get(wobj, keys[k]);
+            if (!w || w->type != J_OBJ) continue;
+            double frac = 0;
+            bool has = num_value(j_obj_get(w, "usedFraction"), &frac) && frac >= 0 && frac <= 10.0;
+            window_put(wins, labels[k], has, frac * 100.0, reset_value(j_obj_get(w, "resetsAt")));
+            if (strcmp(j_str_at(w, "state"), "exhausted") == 0) exhausted = true;
+        }
+    }
+    char note[192];
+    note[0] = '\0';
+    if (plan && plan->type == J_OBJ) {
+        const char *pname = j_str_at(plan, "name");
+        if (!pname[0]) pname = j_str_at(plan, "tier");
+        if (!pname[0]) pname = j_str_at(plan, "status");
+        if (pname[0]) j_obj_set(row, "plan", j_str(pname));
+        const jval_t *exempt = j_obj_get(plan, "exempt");
+        if (exempt && exempt->type == J_BOOL && exempt->b) note_add(note, sizeof(note), "unmetered");
+    }
+    const jval_t *resets = j_obj_get(j, "resets");
+    if (resets && resets->type == J_OBJ) {
+        int64_t avail = 0;
+        if (j_int_at(resets, "available", &avail) && avail > 0) {
+            char rbuf[64];
+            snprintf(rbuf, sizeof(rbuf), "%lld reset%s available", (long long)avail, avail == 1 ? "" : "s");
+            note_add(note, sizeof(note), rbuf);
+        }
+    }
+    if (exhausted) note_add(note, sizeof(note), "limit reached");
+    if (note[0]) j_obj_set(row, "note", j_str(note));
+    j_obj_set(row, "windows", wins);
+    j_free(j);
+}
+
+static void probe_stencil(const cred_t *c, jval_t *row, qerr_t *e) {
+    char err[512];
+    err[0] = '\0';
+    char *auth = NULL;
+    if (strcmp(c->kind, "oauth") == 0) {
+        oa_tok_t tok;
+        bool found = false;
+        if (!oa_load(c->name, &tok, &found, err, sizeof(err))) {
+            snprintf(e->err, sizeof(e->err), "%.300s", err);
+            return;
+        }
+        if (!found) {
+            snprintf(e->err, sizeof(e->err), "no OAuth credential stored");
+            return;
+        }
+        oa_tok_t fresh;
+        bool ok = oa_freshen_at(c->name, &tok, now_ms() + oa_margin_ms("stencil"), &fresh, err, sizeof(err));
+        oa_tok_free(&tok);
+        if (!ok) {
+            snprintf(e->err, sizeof(e->err), "refresh failed: %.200s", err);
+            return;
+        }
+        auth = bearer(fresh.access);
+        oa_tok_free(&fresh);
+    } else if (strcmp(c->kind, "api_key") == 0) {
+        jval_t *entry = NULL;
+        if (!ak_get(c->name, &entry, err, sizeof(err))) {
+            snprintf(e->err, sizeof(e->err), "%.300s", err);
+            return;
+        }
+        const char *key = j_str_at(entry, "key");
+        if (!key[0]) {
+            j_free(entry);
+            snprintf(e->err, sizeof(e->err), "no API key stored");
+            return;
+        }
+        auth = bearer(key);
+        j_free(entry);
+    } else {
+        snprintf(e->err, sizeof(e->err), "no quota endpoint for %s %s", c->provider, c->kind);
+        return;
+    }
+
+    sb_t url;
+    sb_init(&url);
+    const char *base = env_or("STENCIL_CLOUD_URL", "https://cloud.stencil.so");
+    size_t bl = strlen(base);
+    while (bl > 0 && base[bl - 1] == '/') bl--;
+    sb_putn(&url, base, bl);
+    sb_puts(&url, "/v1/usage");
+    const char *hdrs[4] = {
+        auth,
+        "Accept: application/json",
+        STENCIL_CLIENT_HEADER,
+        "User-Agent: omp/19.8.2"
+    };
+    http_resp_t r;
+    bool got = q_http("GET", url.data, NULL, hdrs, 4, &r, e);
+    free(auth);
+    sb_free(&url);
+    if (!got) return;
+    parse_stencil(r.body ? r.body : "", row, e);
+    http_resp_free(&r);
+}
+
 static void row_ident(jval_t *row, const cred_t *c) {
     j_obj_set(row, "id", j_str(c->id));
     j_obj_set(row, "name", j_str(c->name));
@@ -612,6 +743,8 @@ static jval_t *probe_one(const cred_t *c, int64_t prev_fails) {
         probe_codex(c, row, &e);
     } else if (strcmp(c->kind, "api_key") == 0 && strcmp(c->provider, "vercel-ai-gateway") == 0) {
         probe_vercel(c, row, &e);
+    } else if (strcmp(c->provider, "stencil") == 0 && (strcmp(c->kind, "oauth") == 0 || strcmp(c->kind, "api_key") == 0)) {
+        probe_stencil(c, row, &e);
     } else if (strcmp(c->kind, "acp") == 0) {
         supported = false;
         snprintf(e.err, sizeof(e.err), "Antigravity direct quota probe disabled");

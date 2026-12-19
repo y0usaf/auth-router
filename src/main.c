@@ -747,6 +747,12 @@ int main(int argc, char **argv) {
                                 char p[128];
                                 snprintf(p, sizeof(p), "%s", ak_provider(rest_v[0], e));
                                 ok = oa_login_named_interactive(p, rest_v[0], err, sizeof(err));
+                                if (ok) {
+                                    char id[256];
+                                    auth_credential_id(p, rest_v[0], id, sizeof(id));
+                                    auth_forget(id, err, sizeof(err));
+                                    printf("%s\toauth\tready\tprovider %s\n", rest_v[0], p);
+                                }
                             } else {
                                 snprintf(err, sizeof(err), "%s is an API key", rest_v[0]);
                             }
@@ -755,6 +761,12 @@ int main(int argc, char **argv) {
                             snprintf(err, sizeof(err), "name an Antigravity account: auth-router login %s NAME", ACP_PROVIDER);
                         } else if (oa_known(rest_v[0])) {
                             ok = oa_login_named_interactive(rest_v[0], rest_v[0], err, sizeof(err));
+                            if (ok) {
+                                char id[256];
+                                auth_credential_id(rest_v[0], rest_v[0], id, sizeof(id));
+                                auth_forget(id, err, sizeof(err));
+                                printf("%s\toauth\tready\tprovider %s\n", rest_v[0], rest_v[0]);
+                            }
                         } else {
                             ok = auth_login_interactive(rest_v[0], err, sizeof(err));
                         }

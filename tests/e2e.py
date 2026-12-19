@@ -2661,6 +2661,328 @@ def test_acp_order(bin_path, tmp_dir):
     print("PASS antigravity-acp ordered --only: agy2 then agy1 on a usage-limit cooldown only, back to agy2 when it clears, both limited held, a disabled account stops the walk")
 
 
+
+
+def test_stencil_oauth_quota_and_restricted(bin_path, tmp_dir):
+    import base64
+    import hashlib
+    import urllib.parse
+    import urllib.request
+
+    state = {
+        "lock": threading.Lock(),
+        "token_posts": [],
+        "usage_hits": [],
+        "userinfo_hits": [],
+        "reject_scope_once": True,
+        "omit_refresh_on_refresh": True,
+        "usage_mode": "ok",
+        "counter": 0,
+    }
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def reply(self, code, payload, extra=None):
+            body = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            auth = self.headers.get("Authorization", "")
+            if self.path == "/oauth/userinfo":
+                with state["lock"]:
+                    state["userinfo_hits"].append(auth)
+                return self.reply(200, {"email": "dev@stencil.test", "sub": "acct-stencil-42"})
+            if self.path == "/v1/usage":
+                with state["lock"]:
+                    state["usage_hits"].append({
+                        "auth": auth,
+                        "client": self.headers.get("X-Stencil-Client", ""),
+                        "ua": self.headers.get("User-Agent", ""),
+                    })
+                    mode = state["usage_mode"]
+                if mode == "429":
+                    return self.reply(429, {"error": "rate_limited"}, {"Retry-After": "120"})
+                if mode == "401":
+                    return self.reply(401, {"error": "unauthorized"})
+                now_s = int(time.time())
+                if auth == "Bearer sk-omp-testkey":
+                    return self.reply(200, {
+                        "workspaceId": "ws-key",
+                        "plan": {"status": "active", "tier": "team", "exempt": True},
+                        "windows": {
+                            "rolling5h": {"usedFraction": 0.12, "resetsAt": now_s + 3600, "state": "ok"},
+                            "weekly7d": {"usedFraction": 1.0, "resetsAt": now_s + 86400, "state": "exhausted"},
+                        },
+                        "resets": {"available": 2, "redeemable": 1},
+                        "generatedAt": int(time.time() * 1000),
+                        "pollAfter": 15,
+                    })
+                return self.reply(200, {
+                    "workspaceId": "ws-oauth",
+                    "plan": {"status": "active", "tier": "pro", "name": "Pro"},
+                    "windows": {
+                        "rolling5h": {"usedFraction": 0.42, "resetsAt": now_s + 7200, "state": "ok"},
+                        "weekly7d": {"usedFraction": 0.15, "resetsAt": now_s + 172800, "state": "ok"},
+                    },
+                    "resets": {"available": 1, "redeemable": 1},
+                    "generatedAt": int(time.time() * 1000),
+                    "pollAfter": 15,
+                })
+            return self.reply(404, {"error": "not_found"})
+
+        def do_POST(self):
+            if self.path != "/oauth/token":
+                return self.reply(404, {"error": "not_found"})
+            n = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(n).decode()
+            form = urllib.parse.parse_qs(raw, keep_blank_values=True)
+            flat = {k: v[0] for k, v in form.items()}
+            with state["lock"]:
+                state["token_posts"].append({
+                    "ct": self.headers.get("Content-Type", ""),
+                    "form": flat,
+                })
+                gt = flat.get("grant_type")
+                if gt == "authorization_code":
+                    state["counter"] += 1
+                    idx = state["counter"]
+                    return self.reply(200, {
+                        "access_token": f"st-access-{idx}",
+                        "refresh_token": f"st-refresh-{idx}",
+                        "expires_in": 3600,
+                    })
+                if gt == "refresh_token":
+                    if "scope" in flat and state["reject_scope_once"]:
+                        state["reject_scope_once"] = False
+                        return self.reply(400, {"error": "invalid_scope"})
+                    state["counter"] += 1
+                    idx = state["counter"]
+                    out = {
+                        "access_token": f"st-access-{idx}",
+                        "expires_in": 3600,
+                    }
+                    if not state["omit_refresh_on_refresh"]:
+                        out["refresh_token"] = f"st-refresh-{idx}"
+                    return self.reply(200, out)
+            return self.reply(400, {"error": "unsupported_grant_type"})
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+    sdir = os.path.join(tmp_dir, "stencil_state")
+    os.makedirs(sdir, exist_ok=True)
+    env = {
+        "AUTH_ROUTER_STATE_DIR": sdir,
+        "STENCIL_AUTH_URL": base + "/",
+        "STENCIL_CLOUD_URL": base + "/",
+        "STENCIL_CLIENT_ID": "omp",
+        "AUTH_ROUTER_QUOTA_MIN_MS": "0",
+    }
+
+    def run_login(extra_args, extra_env=None, bad_state=False):
+        lenv = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        lenv.update(env)
+        if extra_env:
+            lenv.update(extra_env)
+        proc = subprocess.Popen(
+            [bin_path, "login"] + extra_args,
+            env=lenv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        auth_url = proc.stdout.readline().strip()
+        parsed = urllib.parse.urlparse(auth_url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        assert parsed.path == "/oauth/authorize", auth_url
+        assert qs.get("client_id") == ["omp"], qs
+        assert qs.get("response_type") == ["code"], qs
+        assert qs.get("scope") == ["openid profile email offline_access"], qs
+        assert qs.get("code_challenge_method") == ["S256"], qs
+        st_val = qs["state"][0]
+        assert len(st_val) == 32 and all(c in "0123456789abcdef" for c in st_val), st_val
+        redir = qs["redirect_uri"][0]
+        cb_state = "deadbeef" if bad_state else st_val
+        cb_url = f"{redir}?code=code-123&state={cb_state}"
+        try:
+            with urllib.request.urlopen(cb_url, timeout=5) as r:
+                assert r.status == 200
+        except Exception:
+            proc.kill()
+            raise
+        out, err = proc.communicate(timeout=10)
+        return proc.returncode, auth_url, qs, redir, out, err
+
+    try:
+        rc, _, qs, redir, _, err = run_login(
+            ["stencil"],
+            extra_env={"STENCIL_REDIRECT_URI": "http://127.0.0.1:0/callback"},
+            bad_state=True,
+        )
+        assert rc != 0 and "state mismatch" in err.lower(), (rc, err)
+        assert len(state["token_posts"]) == 0
+
+        rc, _, qs, redir, out, err = run_login(
+            ["stencil"],
+            extra_env={"STENCIL_REDIRECT_URI": "http://127.0.0.1:0/callback"},
+        )
+        assert rc == 0, (out, err)
+        assert "stencil	oauth	ready	provider stencil" in out, out
+        assert len(state["token_posts"]) == 1
+        post = state["token_posts"][0]
+        assert "application/x-www-form-urlencoded" in post["ct"], post
+        verifier = post["form"]["code_verifier"]
+        expected_challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        assert qs["code_challenge"][0] == expected_challenge, (qs, verifier)
+        assert post["form"]["redirect_uri"] == redir, (post, redir)
+        assert post["form"]["code"] == "code-123", post
+        assert post["form"]["client_id"] == "omp", post
+        assert state["userinfo_hits"] == ["Bearer st-access-1"], state["userinfo_hits"]
+
+        auth_path = os.path.join(sdir, "auth.json")
+        stored = json.loads(open(auth_path).read())
+        assert stored["stencil"]["provider"] == "stencil"
+        assert stored["stencil"]["type"] == "oauth"
+        assert stored["stencil"]["access"] == "st-access-1"
+        assert stored["stencil"]["refresh"] == "st-refresh-1"
+        assert stored["stencil"]["extra"]["email"] == "dev@stencil.test"
+        assert stored["stencil"]["extra"]["account_id"] == "acct-stencil-42"
+
+        blocker = None
+        try:
+            blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            blocker.bind(("127.0.0.1", 54547))
+            blocker.listen(1)
+            rc, _, _, redir2, out, err = run_login(["stencil", "work"])
+            assert rc == 0, (out, err)
+            p2 = urllib.parse.urlparse(redir2)
+            assert p2.hostname == "127.0.0.1" and p2.port != 54547 and p2.path == "/callback", redir2
+        finally:
+            if blocker:
+                blocker.close()
+
+        stored = json.loads(open(auth_path).read())
+        assert stored["work"]["provider"] == "stencil"
+        assert stored["work"]["access"] == "st-access-2"
+        stored["stencil"]["expires"] = int(time.time() * 1000) + 120000
+        open(auth_path, "w").write(json.dumps(stored))
+
+        sock = os.path.join(tmp_dir, "stencil.sock")
+        rsock = os.path.join(tmp_dir, "stencil-r.sock")
+        crest = os.path.join(tmp_dir, "crest-auth-stencil")
+        if os.path.exists(crest):
+            os.unlink(crest)
+        os.symlink(bin_path, crest)
+        dp = subprocess.Popen(
+            [bin_path, "daemon", "--socket", sock, "--restricted-socket", rsock, "--state-dir", sdir, "--no-bg-refresh"],
+            env={**{"PATH": os.environ.get("PATH", "/usr/bin:/bin")}, **env},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            for _ in range(50):
+                if os.path.exists(sock) and os.path.exists(rsock):
+                    break
+                time.sleep(0.05)
+
+            r_list = json.loads(run_cmd(crest, ["--socket", rsock, "json", "list"], env=env).stdout)
+            assert r_list["ok"] is True
+            assert "st-refresh-" not in json.dumps(r_list)
+            st_creds = [c for c in r_list["credentials"] if c["provider"] == "stencil"]
+            assert {c["id"] for c in st_creds} == {"stencil", "stencil:work"}, st_creds
+
+            r_tok = json.loads(run_cmd(crest, ["--socket", rsock, "json", "token", "stencil"], env=env).stdout)
+            assert r_tok["ok"] is True, r_tok
+            assert r_tok["provider"] == "stencil"
+            assert r_tok["access"] == "st-access-3", r_tok
+            assert r_tok["email"] == "dev@stencil.test", r_tok
+            assert "refresh" not in json.dumps(r_tok).lower(), r_tok
+
+            refresh_posts = [x["form"] for x in state["token_posts"] if x["form"].get("grant_type") == "refresh_token"]
+            assert len(refresh_posts) == 2, refresh_posts
+            assert refresh_posts[0].get("scope") == "openid profile email offline_access", refresh_posts[0]
+            assert "scope" not in refresh_posts[1], refresh_posts[1]
+            stored = json.loads(open(auth_path).read())
+            assert stored["stencil"]["refresh"] == "st-refresh-1", stored["stencil"]
+
+            state["omit_refresh_on_refresh"] = False
+            stored["stencil"]["expires"] = int(time.time() * 1000) - 1000
+            open(auth_path, "w").write(json.dumps(stored))
+            r_tok2 = json.loads(run_cmd(crest, ["--socket", rsock, "json", "token", "stencil"], env=env).stdout)
+            assert r_tok2["ok"] is True and r_tok2["access"] == "st-access-4", r_tok2
+            stored = json.loads(open(auth_path).read())
+            assert stored["stencil"]["refresh"] == "st-refresh-4", stored["stencil"]
+
+            run_cmd(bin_path, ["--socket", sock, "add", "stencil", "keyacc", "sk-omp-testkey"], env=env)
+            r_key = json.loads(run_cmd(bin_path, ["--socket", rsock, "token", "stencil", "--only", "stencil:keyacc", "--json"], env=env).stdout)
+            assert r_key["ok"] is True and r_key["key"] == "sk-omp-testkey", r_key
+
+            r_route = unix_rpc_raw(rsock, json.dumps({"v": 1, "op": "route", "routes": [{"provider": "stencil", "model": "whiskers-latest"}]}))
+            assert r_route["ok"] is True and r_route["provider"] == "stencil", r_route
+            assert "refresh" not in json.dumps(r_route).lower(), r_route
+
+            r_deny_exp = unix_rpc_raw(rsock, json.dumps({"v": 1, "op": "export"}))
+            assert r_deny_exp["ok"] is False and "restricted" in r_deny_exp["error"], r_deny_exp
+            r_deny_q = unix_rpc_raw(rsock, json.dumps({"v": 1, "op": "quota"}))
+            assert r_deny_q["ok"] is False and "restricted" in r_deny_q["error"], r_deny_q
+
+            q_raw = run_cmd(bin_path, ["--socket", sock, "quota", "--json"], env=env).stdout
+            for secret in ("st-access-4", "st-refresh-4", "sk-omp-testkey"):
+                assert secret not in q_raw, f"quota leaked {secret}"
+            q = json.loads(q_raw)
+            rows = {a["id"]: a for a in q["accounts"]}
+            so = rows["stencil"]
+            assert so["status"] == "ok" and so["plan"] == "Pro", so
+            sw = {w["label"]: w for w in so["windows"]}
+            assert sw["5h"]["used"] == 42 and sw["7d"]["used"] == 15, sw
+            assert sw["5h"]["resets_ms"] > 1000000000000 and sw["7d"]["resets_ms"] > 1000000000000, sw
+            assert "1 reset available" in so["note"], so
+            sk = rows["stencil:keyacc"]
+            assert sk["status"] == "ok" and sk["plan"] == "team", sk
+            assert "unmetered" in sk["note"] and "2 resets available" in sk["note"] and "limit reached" in sk["note"], sk
+            skw = {w["label"]: w for w in sk["windows"]}
+            assert skw["5h"]["used"] == 12 and skw["7d"]["used"] == 100, skw
+            assert any(h["client"].startswith("omp/") and h["auth"] == "Bearer st-access-4" for h in state["usage_hits"]), state["usage_hits"]
+            assert any(h["auth"] == "Bearer sk-omp-testkey" for h in state["usage_hits"]), state["usage_hits"]
+
+            table = run_cmd(bin_path, ["--socket", sock, "quota"], env=env).stdout
+            assert "stencil" in table and "42%" in table and "15%" in table, table
+
+            state["usage_mode"] = "429"
+            q429 = json.loads(run_cmd(bin_path, ["--socket", sock, "quota", "--json"], env=env).stdout)
+            r429 = {a["id"]: a for a in q429["accounts"]}["stencil"]
+            assert r429["status"] == "error" and r429["retry_after_s"] == 120, r429
+
+            state["usage_mode"] = "401"
+            q401 = json.loads(run_cmd(bin_path, ["--direct", "quota", "--json"], env=env).stdout)
+            r401 = {a["id"]: a for a in q401["accounts"]}["stencil"]
+            assert r401["status"] == "error" and "401" in r401["error"], r401
+        finally:
+            dp.terminate()
+            try:
+                dp.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                dp.kill()
+                dp.wait(timeout=5)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    print("PASS stencil oauth login + PKCE/state + port fallback + refresh/invalid_scope/rotation + quota + restricted sealing")
+
+
 def main():
     bin_path = sys.argv[1]
     closure_size_file = sys.argv[2] if len(sys.argv) > 2 else None
@@ -2694,6 +3016,7 @@ def main():
         test_sha1_root_ca_chain(bin_path, tmp)
         test_quota_and_atop(bin_path, tmp)
         test_atop_tty(bin_path, tmp)
+        test_stencil_oauth_quota_and_restricted(bin_path, tmp)
     print("ALL E2E PASSED")
 
 

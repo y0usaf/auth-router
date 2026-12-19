@@ -113,7 +113,7 @@ static bool is_core_route_key(const char *k) {
         "v", "ok", "access", "expires", "provider", "login", "login_id",
         "kind", "credential_id", "model", "http_status", "retry_ms",
         "retry_s", "primary_retry_ms", "is_fallback", "route_rank",
-        "ready_cnt", "error", "retry", "status"
+        "ready_cnt", "error", "retry", "status", "refresh", "refresh_token"
     };
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         if (strcmp(k, keys[i]) == 0) return true;
@@ -168,9 +168,10 @@ static bool fill_cred_secret(const cred_t *c, jval_t *out, bool refresh_sync, ch
             return false;
         }
         int64_t now = now_ms();
-        if (refresh_sync && !oa_fresh(&tok, now)) {
+        int64_t margin = oa_margin_ms(c->provider);
+        if (refresh_sync && (!tok.access || !tok.access[0] || (tok.expires != 0 && tok.expires - margin <= now))) {
             oa_tok_t fresh;
-            if (!oa_freshen_at(c->name, &tok, now + 60000, &fresh, err, err_n)) {
+            if (!oa_freshen_at(c->name, &tok, now + margin, &fresh, err, err_n)) {
                 oa_tok_free(&tok);
                 return false;
             }
@@ -1164,6 +1165,9 @@ static int start_refresh_job(refresh_job_t *jobs, const char *kind, const char *
                     j_obj_set(out, "ok", j_bool(true));
                     j_obj_set(out, "access", j_str(fresh.access));
                     j_obj_set(out, "expires", j_int(fresh.expires));
+                    if (fresh.extra && fresh.extra->type == J_OBJ) {
+                        j_obj_set(out, "extra", j_clone(fresh.extra));
+                    }
                     oa_tok_free(&fresh);
                     ok = true;
                 }
@@ -1250,6 +1254,7 @@ static void finish_refresh_job(refresh_job_t *job,
                 j_obj_set(res, "credential_id", j_str(w->cred.id));
                 j_obj_set(res, "access", j_str(access));
                 j_obj_set(res, "expires", j_int(expires));
+                copy_oauth_extra(j_obj_get(parsed, "extra"), res);
                 client_queue_json(c, res);
                 j_free(res);
             } else {
@@ -1462,12 +1467,15 @@ static void handle_client_line(client_t *clients,
             j_free(req);
             return;
         }
+        int64_t lead_ms = (pres.has_selected && has_cred && strcmp(cred.kind, "oauth") == 0)
+                              ? oa_margin_ms(cred.provider)
+                              : 60000;
         if (pres.has_selected && has_cred &&
             (strcmp(cred.kind, "login") == 0 || strcmp(cred.kind, "oauth") == 0) &&
-            cred_needs_refresh(&cred, now_ms(), 60000, err, sizeof(err))) {
+            cred_needs_refresh(&cred, now_ms(), lead_ms, err, sizeof(err))) {
             int jidx = find_job(jobs, cred.kind, cred.name);
             if (jidx < 0) {
-                jidx = start_refresh_job(jobs, cred.kind, cred.name, 60000, err, sizeof(err));
+                jidx = start_refresh_job(jobs, cred.kind, cred.name, lead_ms, err, sizeof(err));
             }
             refresh_waiter_t *w = add_waiter(jobs, jidx, cidx, c->conn_id);
             if (w) {
