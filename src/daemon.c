@@ -496,6 +496,10 @@ static bool eval_route_plan(const jval_t *req,
                     any_held = false;
                     break;
                 }
+                if (pres_out->disabled) {
+                    any_held = false;
+                    break;
+                }
                 int64_t until = 0;
                 if (auth_disabled_hold(&holds, id, now, &until)) {
                     pres_out->disabled = true;
@@ -853,6 +857,21 @@ static jval_t *exec_non_route_op(const jval_t *req, int64_t started_ms, bool bg_
         j_obj_set(r, "limited", j_bool(limited));
         j_obj_set(r, "retry", j_bool(limited || missing || disallowed));
         j_obj_set(r, "cooldown_ms", j_int(cooldown_ms));
+        return r;
+    }
+
+    if (strcmp(op, "enable") == 0) {
+        if (strcmp(j_str_at(req, "provider"), "google") != 0) return make_err("enable takes: google");
+        str_list_t ended = {0};
+        if (!auth_enable_google(&ended, err, sizeof(err))) {
+            str_list_free(&ended);
+            return make_err(err);
+        }
+        jval_t *r = make_ok();
+        jval_t *arr = j_arr();
+        for (size_t i = 0; i < ended.len; i++) j_arr_push(arr, j_str(ended.items[i]));
+        j_obj_set(r, "enabled", arr);
+        str_list_free(&ended);
         return r;
     }
 

@@ -2616,7 +2616,8 @@ def test_acp_order(bin_path, tmp_dir):
     held = tok()
     assert held["login_id"] == "" and held["http_status"] == 429 and held["reason"] == "disabled" and held["held_id"] == "antigravity-acp:agy2", held
     assert 86000000 < held["retry_ms"] <= 86400000, held
-    assert tok("antigravity-acp:agy1")["login"] == "agy1"
+    other = tok("antigravity-acp:agy1")
+    assert other["login_id"] == "" and other["reason"] == "disabled" and other["held_id"] == "antigravity-acp:agy2", other
     status = json.loads(run_cmd(bin_path, ["--direct", "json", "status"], env=env).stdout)
     assert [h["reason"] for h in status["holds"] if h["id"] == "antigravity-acp:agy2"] == ["disabled"], status["holds"]
     plain = cool("agy2", "10m", "gemini-4-neon", "--status", "429")

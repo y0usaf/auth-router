@@ -9,6 +9,8 @@
 #define ACP_PROVIDER "antigravity-acp"
 #define AUTH_MAX_COOLDOWN_MS (24LL * 3600LL * 1000LL)
 #define AUTH_OAUTH_DISALLOWED_COOLDOWN_MS (3600LL * 1000LL)
+#define AUTH_UNTIL_ENABLED INT64_MAX
+#define AUTH_ENABLE_NOTE "disabled, until: auth-router enable google"
 
 typedef struct {
     char *name;
@@ -119,6 +121,7 @@ bool auth_disable(const char *id, const char *model, int64_t cooldown_ms, char *
 bool auth_disabled_hold(const hold_list_t *holds, const char *id, int64_t now, int64_t *until_out);
 bool auth_oauth_disallowed(const char *id, int status, const char *body, int64_t cooldown_ms, bool *disallowed_out, char *err, size_t err_n);
 bool auth_forget(const char *id, char *err, size_t err_n);
+bool auth_enable_google(str_list_t *ended, char *err, size_t err_n);
 
 int64_t auth_reading(const char *id, const char *model);
 hold_t auth_hold_for(const char *id, const char *model, const hold_list_t *holds);

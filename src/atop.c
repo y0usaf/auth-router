@@ -4,6 +4,7 @@
 #include "daemon.h"
 #include "json.h"
 #include "quota.h"
+#include "store.h"
 #include "util.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -274,6 +275,10 @@ static const char *hold_detail(const jval_t *hold, const jval_t *account, int64_
         !j_int_at(hold, "until", &until) || until <= now) return NULL;
     const char *name = j_str_at(hold, "model");
     clean_copy(model, model_n, name[0] ? name : "all models");
+    if (until == AUTH_UNTIL_ENABLED) {
+        clean_copy(left, left_n, "");
+        return AUTH_ENABLE_NOTE;
+    }
     fmt_left(until - now, left, left_n);
     return strcmp(j_str_at(hold, "reason"), "disabled") == 0 ? "disabled" : "cooldown";
 }

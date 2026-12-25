@@ -32,6 +32,7 @@ static const char *USAGE =
     "  top <name>\n"
     "  rotate [provider]\n"
     "  cool <id> [model] <duration|ms> [--status N] [--reason disabled]\n"
+    "  enable google           ends the disabled hold on every Google account. No bot runs it without y0usaf's explicit yes.\n"
     "  token <provider> [model] [--prefer ID] [--top ID] [--rotate-from ID] [--only ID[,ID...]] [--now-ms MS] [--json]\n"
     "  route <provider:model ...> [--exclude-provider P] [--prefer ID] [--top ID] [--rotate-from ID] [--only ID] [--now-ms MS] [--json]\n"
     "  quota [--json]          (also installed as atop: live quota table)\n"
@@ -508,10 +509,12 @@ int main(int argc, char **argv) {
                 if (holds && holds->type == J_ARR && holds->arr_len > 0) {
                     for (size_t i = 0; i < holds->arr_len; i++) {
                         const jval_t *h = holds->arr[i];
-                        int64_t rem = 0;
+                        int64_t rem = 0, until = 0;
                         j_int_at(h, "remaining_ms", &rem);
+                        j_int_at(h, "until", &until);
                         char sp[64];
-                        auth_span(rem, sp, sizeof(sp));
+                        if (until == AUTH_UNTIL_ENABLED) snprintf(sp, sizeof(sp), "%s", AUTH_ENABLE_NOTE);
+                        else auth_span(rem, sp, sizeof(sp));
                         printf("hold\t%s\t%s\t%s\n",
                                j_str_at(h, "id"),
                                j_str_at(h, "model")[0] ? j_str_at(h, "model") : "*",
@@ -583,6 +586,25 @@ int main(int argc, char **argv) {
         if (!resp) return 1;
         const char *rot = j_str_at(resp, "rotated");
         if (rot[0]) printf("rotated %s\n", rot);
+        j_free(resp);
+        return 0;
+    }
+
+    if (strcmp(cmd, "enable") == 0) {
+        if (rest_c != 1 || strcmp(rest_v[0], "google") != 0) {
+            fail("usage: auth-router enable google (no bot runs it without y0usaf's explicit yes)");
+            return 1;
+        }
+        jval_t *req = new_req("enable");
+        j_obj_set(req, "provider", j_str("google"));
+        jval_t *resp = router_call_ok(req, sock_path, force_direct, err, sizeof(err));
+        if (!resp) return 1;
+        const jval_t *ids = j_obj_get(resp, "enabled");
+        if (!ids || ids->type != J_ARR || ids->arr_len == 0) {
+            printf("no Google account is held as disabled\n");
+        } else {
+            for (size_t i = 0; i < ids->arr_len; i++) printf("enabled\t%s\n", ids->arr[i]->s);
+        }
         j_free(resp);
         return 0;
     }

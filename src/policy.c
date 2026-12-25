@@ -70,11 +70,25 @@ bool policy_route(const route_req_t *req, policy_res_t *out, char *err, size_t e
     bool acp_signed_seen = false;
 
     size_t pool_len = req->pool ? req->pool->len : 0;
+    const char *disabled_google = NULL;
+    bool blocked = false;
+    for (size_t i = 0; req->holds && i < req->holds->len; i++) {
+        if (req->holds->items[i].until == AUTH_UNTIL_ENABLED) {
+            disabled_google = req->holds->items[i].id;
+            break;
+        }
+    }
 
     for (size_t i = 0; i < req->route_cnt; i++) {
         const route_cand_t *rc = &req->routes[i];
         if (excl && strcmp(rc->provider, excl) == 0) continue;
-        if (strcmp(rc->provider, ACP_PROVIDER) == 0) acp_route = true;
+        if (strcmp(rc->provider, ACP_PROVIDER) == 0) {
+            acp_route = true;
+            if (disabled_google) {
+                blocked = true;
+                continue;
+            }
+        }
 
         for (size_t j = 0; j < pool_len; j++) {
             const cred_t *c = &req->pool->items[j];
@@ -150,6 +164,14 @@ bool policy_route(const route_req_t *req, policy_res_t *out, char *err, size_t e
         out->retry_s = (has_wait && min_wait_ms > 0) ? ((min_wait_ms + 999) / 1000) : 0;
         out->ready_cnt = 0;
         out->acp_unsigned = !has_wait && acp_route && !acp_signed_seen;
+        if (blocked && !has_wait) {
+            out->disabled = true;
+            out->http_status = 429;
+            out->retry_ms = AUTH_MAX_COOLDOWN_MS;
+            out->retry_s = AUTH_MAX_COOLDOWN_MS / 1000;
+            out->acp_unsigned = false;
+            snprintf(out->held_id, sizeof(out->held_id), "%s", disabled_google);
+        }
     }
 
     return true;

@@ -4,9 +4,11 @@
 #include "util.h"
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <sys/stat.h>
 
 void login_free(login_t *l) {
@@ -579,6 +581,11 @@ static bool auth_reset(const kv_t *headers, size_t hcnt, int64_t now, int64_t *o
     return false;
 }
 
+static bool google_id(const char *id) {
+    size_t n = strlen(ACP_PROVIDER);
+    return strncmp(id, ACP_PROVIDER, n) == 0 && (id[n] == ':' || id[n] == '\0');
+}
+
 bool auth_holds(hold_list_t *out, char *err, size_t err_n) {
     memset(out, 0, sizeof(*out));
     char *text = NULL;
@@ -592,7 +599,9 @@ bool auth_holds(hold_list_t *out, char *err, size_t err_n) {
             int fc = split_tabs(p, 6, fields);
             int64_t u = 0;
             if (fc == 4 && str_to_i64(fields[2], &u)) {
-                hold_list_push(out, fields[0], fields[1], u, strcmp(fields[3], "reset") == 0, strcmp(fields[3], "disabled") == 0);
+                bool disabled = strcmp(fields[3], "disabled") == 0;
+                bool lasting = disabled && google_id(fields[0]);
+                hold_list_push(out, fields[0], lasting ? "" : fields[1], lasting ? AUTH_UNTIL_ENABLED : u, strcmp(fields[3], "reset") == 0, disabled);
             }
         }
         if (!nl) break;
@@ -614,10 +623,22 @@ static bool write_holds(const hold_list_t *holds, char *err, size_t err_n) {
     }
     bool ok = state_write_text("/limits", sb.data, sb.len, err, err_n);
     sb_free(&sb);
+    if (ok) {
+        char dir[1024];
+        state_dir(dir, sizeof(dir));
+        int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        ok = fd >= 0 && fsync(fd) == 0;
+        if (!ok) snprintf(err, err_n, "/limits: %s", strerror(errno));
+        if (fd >= 0) close(fd);
+    }
     return ok;
 }
 
 static bool record_hold(const char *id, const char *model, int64_t now, int64_t until, bool has_reset, bool disabled, char *err, size_t err_n) {
+    if (disabled && google_id(id)) {
+        until = AUTH_UNTIL_ENABLED;
+        model = "";
+    }
     int fd = -1;
     if (!state_lock("/logins.lock", &fd, err, err_n)) return false;
     hold_list_t cur = {0};
@@ -808,7 +829,7 @@ bool auth_forget(const char *id, char *err, size_t err_n) {
         int64_t now = now_ms();
         hold_list_t next = {0};
         for (size_t i = 0; i < cur.len; i++) {
-            if (cur.items[i].until > now && strcmp(cur.items[i].id, id) != 0) {
+            if (cur.items[i].until > now && (strcmp(cur.items[i].id, id) != 0 || cur.items[i].until == AUTH_UNTIL_ENABLED)) {
                 hold_list_push(&next, cur.items[i].id, cur.items[i].model, cur.items[i].until, cur.items[i].reset, cur.items[i].disabled);
             }
         }
@@ -819,6 +840,29 @@ bool auth_forget(const char *id, char *err, size_t err_n) {
     file_unlock(fd);
     if (!ok) return false;
     return auth_model_update(id, "", false, err, err_n);
+}
+
+bool auth_enable_google(str_list_t *ended, char *err, size_t err_n) {
+    int fd = -1;
+    if (!state_lock("/logins.lock", &fd, err, err_n)) return false;
+    hold_list_t cur = {0};
+    bool ok = auth_holds(&cur, err, err_n);
+    if (ok) {
+        int64_t now = now_ms();
+        hold_list_t next = {0};
+        for (size_t i = 0; i < cur.len; i++) {
+            if (cur.items[i].until == AUTH_UNTIL_ENABLED) {
+                if (!str_list_has(ended, cur.items[i].id)) str_list_push(ended, cur.items[i].id);
+            } else if (cur.items[i].until > now) {
+                hold_list_push(&next, cur.items[i].id, cur.items[i].model, cur.items[i].until, cur.items[i].reset, cur.items[i].disabled);
+            }
+        }
+        if (ended->len) ok = write_holds(&next, err, err_n);
+        hold_list_free(&next);
+    }
+    hold_list_free(&cur);
+    file_unlock(fd);
+    return ok;
 }
 
 int64_t auth_reading(const char *id, const char *model) {
@@ -877,6 +921,10 @@ void auth_span(int64_t ms, char *out, size_t n) {
 void auth_rest(const hold_t *h, int64_t now, char *out, size_t n) {
     if (h->until <= now) {
         snprintf(out, n, "ready");
+        return;
+    }
+    if (h->until == AUTH_UNTIL_ENABLED) {
+        snprintf(out, n, "%s", AUTH_ENABLE_NOTE);
         return;
     }
     char span[64];
