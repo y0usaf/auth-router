@@ -634,7 +634,40 @@ static bool write_holds(const hold_list_t *holds, char *err, size_t err_n) {
     return ok;
 }
 
-static bool record_hold(const char *id, const char *model, int64_t now, int64_t until, bool has_reset, bool disabled, char *err, size_t err_n) {
+static bool write_google_note(const char *id, const char *by, int64_t now, char *err, size_t err_n) {
+    char name[48];
+    size_t n = 0;
+    for (const char *p = by ? by : ""; *p && n + 1 < sizeof(name); p++) {
+        if (isalnum((unsigned char)*p) || strchr("-_. ", *p)) name[n++] = *p;
+    }
+    name[n] = '\0';
+    sb_t sb;
+    sb_init(&sb);
+    sb_printf(&sb, "%s\t%s\t%lld\n", id, name, (long long)now);
+    bool ok = state_write_text("/disabled", sb.data, sb.len, err, err_n);
+    sb_free(&sb);
+    return ok;
+}
+
+bool auth_google_note(const hold_list_t *holds, disabled_note_t *out) {
+    memset(out, 0, sizeof(*out));
+    char *text = NULL;
+    char err[256];
+    if (!state_read_text("/disabled", &text, err, sizeof(err))) return false;
+    char *nl = strchr(text, '\n');
+    if (nl) *nl = '\0';
+    char *fields[4];
+    bool ok = split_tabs(text, 4, fields) == 3 && str_to_i64(fields[2], &out->at);
+    if (ok) {
+        snprintf(out->id, sizeof(out->id), "%s", fields[0]);
+        snprintf(out->by, sizeof(out->by), "%s", fields[1]);
+        ok = google_id(out->id) && auth_disabled_hold(holds, out->id, now_ms(), NULL);
+    }
+    free(text);
+    return ok;
+}
+
+static bool record_hold(const char *id, const char *model, const char *by, int64_t now, int64_t until, bool has_reset, bool disabled, char *err, size_t err_n) {
     if (disabled && google_id(id)) {
         until = AUTH_UNTIL_ENABLED;
         model = "";
@@ -643,6 +676,11 @@ static bool record_hold(const char *id, const char *model, int64_t now, int64_t 
     if (!state_lock("/logins.lock", &fd, err, err_n)) return false;
     hold_list_t cur = {0};
     bool ok = auth_holds(&cur, err, err_n);
+    if (ok && until == AUTH_UNTIL_ENABLED) {
+        bool first = true;
+        for (size_t i = 0; i < cur.len; i++) first = first && cur.items[i].until != AUTH_UNTIL_ENABLED;
+        if (first) ok = write_google_note(id, by, now, err, err_n);
+    }
     if (ok) {
         hold_list_t active = {0};
         bool keep_existing = false;
@@ -689,19 +727,19 @@ bool auth_limit(const char *id, const char *model, int status, const kv_t *heade
     int64_t until = now + cooldown_ms;
     bool has_reset = auth_reset(headers, hcnt, now, &until);
     if (until > now + AUTH_MAX_COOLDOWN_MS) until = now + AUTH_MAX_COOLDOWN_MS;
-    bool ok = record_hold(id, model ? model : "", now, until, has_reset, false, err, err_n);
+    bool ok = record_hold(id, model ? model : "", NULL, now, until, has_reset, false, err, err_n);
     if (ok) *limited_out = true;
     return ok;
 }
 
-bool auth_disable(const char *id, const char *model, int64_t cooldown_ms, char *err, size_t err_n) {
+bool auth_disable(const char *id, const char *model, const char *by, int64_t cooldown_ms, char *err, size_t err_n) {
     if (!valid_id(id, err, err_n) || !valid_model(model, err, err_n)) return false;
     if (cooldown_ms <= 0 || cooldown_ms > AUTH_MAX_COOLDOWN_MS) {
         snprintf(err, err_n, "cooldown_ms out of range");
         return false;
     }
     int64_t now = now_ms();
-    return record_hold(id, model ? model : "", now, now + cooldown_ms, false, true, err, err_n);
+    return record_hold(id, model ? model : "", by, now, now + cooldown_ms, false, true, err, err_n);
 }
 
 bool auth_disabled_hold(const hold_list_t *holds, const char *id, int64_t now, int64_t *until_out) {
@@ -734,7 +772,7 @@ bool auth_oauth_disallowed(const char *id, int status, const char *body, int64_t
     j_free(root);
     if (!match) return true;
     int64_t now = now_ms();
-    bool ok = record_hold(id, "", now, now + cooldown_ms, false, false, err, err_n);
+    bool ok = record_hold(id, "", NULL, now, now + cooldown_ms, false, false, err, err_n);
     if (ok) *disallowed_out = true;
     return ok;
 }

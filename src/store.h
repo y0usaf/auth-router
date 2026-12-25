@@ -9,7 +9,7 @@
 #define ACP_PROVIDER "antigravity-acp"
 #define AUTH_MAX_COOLDOWN_MS (24LL * 3600LL * 1000LL)
 #define AUTH_OAUTH_DISALLOWED_COOLDOWN_MS (3600LL * 1000LL)
-#define AUTH_UNTIL_ENABLED INT64_MAX
+#define AUTH_UNTIL_ENABLED 253402300799000LL
 #define AUTH_ENABLE_NOTE "disabled, until: auth-router enable google"
 
 typedef struct {
@@ -117,7 +117,14 @@ bool auth_models(unavail_list_t *out, char *err, size_t err_n);
 bool auth_unavailable(const char *id, const char *model, const unavail_list_t *rows);
 bool auth_model_update(const char *id, const char *model, bool missing, char *err, size_t err_n);
 bool auth_model_missing(const char *id, const char *model, int status, const char *body, bool *missing_out, char *err, size_t err_n);
-bool auth_disable(const char *id, const char *model, int64_t cooldown_ms, char *err, size_t err_n);
+typedef struct {
+    char id[128];
+    char by[48];
+    int64_t at;
+} disabled_note_t;
+
+bool auth_disable(const char *id, const char *model, const char *by, int64_t cooldown_ms, char *err, size_t err_n);
+bool auth_google_note(const hold_list_t *holds, disabled_note_t *out);
 bool auth_disabled_hold(const hold_list_t *holds, const char *id, int64_t now, int64_t *until_out);
 bool auth_oauth_disallowed(const char *id, int status, const char *body, int64_t cooldown_ms, bool *disallowed_out, char *err, size_t err_n);
 bool auth_forget(const char *id, char *err, size_t err_n);

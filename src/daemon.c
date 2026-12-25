@@ -343,6 +343,12 @@ static jval_t *build_status_or_list(bool include_holds, char *err, size_t err_n)
             j_obj_set(ho, "reason", j_str(holds.items[i].disabled ? "disabled" : "limit"));
             j_arr_push(harr, ho);
         }
+        disabled_note_t note = {0};
+        if (auth_google_note(&holds, &note)) {
+            j_obj_set(res, "disabled_id", j_str(note.id));
+            j_obj_set(res, "disabled_by", j_str(note.by));
+            j_obj_set(res, "disabled_at", j_int(note.at));
+        }
         j_obj_set(res, "holds", harr);
 
         jval_t *uarr = j_arr();
@@ -598,7 +604,16 @@ static jval_t *build_route_response(const policy_res_t *pres, const cred_t *cred
         j_obj_set(res, "status", j_int(pres->http_status));
         if (pres->disabled) {
             j_obj_set(res, "reason", j_str("disabled"));
-            j_obj_set(res, "held_id", j_str(pres->held_id));
+            disabled_note_t note = {0};
+            hold_list_t held = {0};
+            bool noted = strncmp(pres->held_id, ACP_PROVIDER ":", sizeof(ACP_PROVIDER)) == 0 &&
+                         auth_holds(&held, err, err_n) && auth_google_note(&held, &note);
+            hold_list_free(&held);
+            j_obj_set(res, "held_id", j_str(noted ? note.id : pres->held_id));
+            if (noted) {
+                j_obj_set(res, "held_by", j_str(note.by));
+                j_obj_set(res, "held_at", j_int(note.at));
+            }
         }
     }
     return res;
@@ -783,7 +798,7 @@ static jval_t *exec_non_route_op(const jval_t *req, int64_t started_ms, bool bg_
         if (reason[0]) {
             if (strcmp(reason, "disabled") != 0) return make_err("cool reason must be disabled");
             if (!has_custom_cooldown) return make_err("a disabled hold needs a duration");
-            if (!auth_disable(resolved_id, model, cooldown_ms, err, sizeof(err))) return make_err(err);
+            if (!auth_disable(resolved_id, model, j_str_at(req, "by"), cooldown_ms, err, sizeof(err))) return make_err(err);
             jval_t *r = make_ok();
             j_obj_set(r, "id", j_str(resolved_id));
             j_obj_set(r, "model", j_str(model));
