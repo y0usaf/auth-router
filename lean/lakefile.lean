@@ -1,0 +1,38 @@
+import Lake
+open Lake DSL
+
+require tsp from ".." / ".." / "martel" / "packages" / "tsp"
+require «bot-tools» from ".." / ".." / "bot-tools"
+require martel from ".." / ".." / "martel" / "packages" / "martel"
+
+package authrouter
+
+@[default_target]
+lean_lib AuthRouter
+
+lean_lib Daemon
+
+@[default_target]
+lean_exe parity where
+  root := `Parity
+
+lean_lib Router
+
+@[default_target]
+target «auth-router-lean» pkg : System.FilePath := do
+  let some module ← findModule? `Router | error "there is no Router"
+  let tools ← [`martel, `«martel-ir-export»].mapM fun tool => do
+    let some exe ← findLeanExe? tool | error s!"there is no {tool}"
+    exe.exe.fetch
+  let env := (← getWorkspace).augmentedEnvVars
+  let out := pkg.binDir / "auth-router-lean"
+  let olean ← module.olean.fetch
+  let parts ← (← (← module.transImports.fetch).await).mapM (·.olean.fetch)
+  (Job.collectList (olean :: tools)).bindM fun files => (Job.collectArray parts).mapM fun _ => do
+    buildFileUnlessUpToDate' out do
+      createParentDirs out
+      let lir := out.toString ++ ".lir"
+      proc { cmd := files[2]!.toString, args := #["--module", "Router", "--entry", "main", "-o", lir], env } (quiet := true)
+      proc { cmd := files[1]!.toString, args := #["lean-build", lir, "--auto-hooks", "-o", out.toString] } (quiet := true)
+      IO.FS.removeFile lir
+    pure out

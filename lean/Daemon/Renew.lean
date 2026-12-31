@@ -1,0 +1,290 @@
+import Daemon.Store
+
+namespace Daemon
+
+open AuthRouter Tsp Files
+
+structure Target where
+  kind : Kind
+  name : String
+  id : String
+  provider : String
+
+structure Grant where
+  access : String
+  refresh : String
+  expires : Int
+
+inductive Answered
+  | granted (grant : Grant)
+  | refused
+  | failed (why : String)
+  | rescope
+
+def kindWord (k : Kind) : String := if k == .login then "login" else "oauth"
+
+def lockName (t : Target) : String := s!"refresh-{kindWord t.kind}-{hash t.name}.lock"
+
+def journalName (t : Target) (sent : String) : String :=
+  s!"renew-{kindWord t.kind}-{hash t.name}-{(hash sent).take 32}.json"
+
+def urlOr (name fallback : String) : IO String := do pure ((← env name).getD fallback)
+
+def tokenUrl (provider : String) : IO String := do
+  match provider with
+  | "xai" => urlOr "XAI_OAUTH_TOKEN_URL" "https://auth.x.ai/oauth/token"
+  | "kimi-coding" => urlOr "KIMI_OAUTH_TOKEN_URL" "https://auth.kimi.com/api/oauth/token"
+  | "github-copilot" => urlOr "COPILOT_OAUTH_TOKEN_URL" "https://github.com/login/oauth/access_token"
+  | "meta" => urlOr "META_OAUTH_TOKEN_URL" "https://auth.meta.com/oauth/token"
+  | "qwen-oauth" => urlOr "QWEN_OAUTH_TOKEN_URL" "https://chat.qwen.ai/api/v1/oauth2/token"
+  | "nous" => urlOr "NOUS_OAUTH_TOKEN_URL" "https://portal.nousresearch.com/api/oauth/token"
+  | "minimax" => urlOr "MINIMAX_OAUTH_TOKEN_URL" "https://api.minimax.io/oauth/token"
+  | "openai-codex" => urlOr "CODEX_OAUTH_TOKEN_URL" "https://auth.openai.com/oauth/token"
+  | "google-gemini-cli" | "google-antigravity" => urlOr "GOOGLE_OAUTH_TOKEN_URL" "https://oauth2.googleapis.com/token"
+  | "cursor" => urlOr "CURSOR_OAUTH_TOKEN_URL" "https://api2.cursor.sh/oauth/token"
+  | "stencil" =>
+    let base := (← urlOr "STENCIL_AUTH_URL" "https://auth.stencil.so").dropEndWhile (· == '/')
+    pure s!"{base}/oauth/token"
+  | _ => pure ""
+
+def clientId (provider : String) : String :=
+  match provider with
+  | "xai" => "xai-cli"
+  | "kimi-coding" => "17e5f671-d194-4dfb-9706-5516cb48c098"
+  | "github-copilot" => "Iv1.b507a08c87ecfe98"
+  | "qwen-oauth" => "f0304373b74a44d2b584a3fb70ca9e56"
+  | "openai-codex" => "app_EMoamEEZ73f0CkXaXp7hrann"
+  | "cursor" => "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB"
+  | _ => provider
+
+def encoded (s : String) : String :=
+  let digit (n : Nat) : Char := if n < 10 then Char.ofNat (48 + n) else Char.ofNat (55 + n)
+  String.ofList (s.toUTF8.toList.flatMap fun b =>
+    let c := Char.ofNat b.toNat
+    if b < 128 && (c.isAlphanum || "-_.~".contains c) then [c]
+    else ['%', digit (b.toNat / 16), digit (b.toNat % 16)])
+
+def form (fields : List (String × String)) : String :=
+  "&".intercalate (fields.map fun (k, v) => s!"{k}={encoded v}")
+
+structure Request where
+  url : String
+  agent : String
+  type : String
+  body : String
+
+def request (t : Target) (token : String) (withScope : Bool) : IO Request := do
+  let json (client : String) : String :=
+    (Json.obj [("grant_type", .str "refresh_token"), ("client_id", .str client), ("refresh_token", .str token)]).text true
+  if t.kind == .login then
+    return { url := ← urlOr "CREST_AUTH_TOKEN_URL" "https://platform.claude.com/v1/oauth/token",
+             agent := "claude-cli/2.1.280", type := "application/json",
+             body := json "9d1c250a-e61b-44d9-88ed-5944d1962f5e" }
+  let url ← tokenUrl t.provider
+  if url == "" then Disk.fail s!"{t.provider}: token refresh URL not configured"
+  let made (type body : String) : Request := { url, agent := "auth-router/0.1", type, body }
+  if t.provider == "cursor" then return made "application/json" (json (clientId "cursor"))
+  let urlencoded := "application/x-www-form-urlencoded"
+  if t.provider == "stencil" then
+    let client := (← env "STENCIL_CLIENT_ID").getD "omp"
+    return made urlencoded (form ([("grant_type", "refresh_token"), ("refresh_token", token), ("client_id", client)] ++
+      if withScope then [("scope", "openid profile email offline_access")] else []))
+  return made urlencoded (form [("grant_type", "refresh_token"), ("client_id", clientId t.provider), ("refresh_token", token)])
+
+def quoted (value : String) : IO String := do
+  if value.toList.any (·.toNat < 32) then Disk.fail "a control character in a token request"
+  pure ("\"" ++ (value.replace "\\" "\\\\" |>.replace "\"" "\\\"") ++ "\"")
+
+def config (r : Request) (journal : String) : IO String := do
+  let set (key value : String) : IO String := do pure s!"{key} = {← quoted value}\n"
+  let mut text := "silent\nproto = \"=http,https\"\nnoproxy = \"*\"\nconnect-timeout = 20\nmax-time = 120\nwrite-out = \"%{http_code}\"\n"
+  for (key, value) in [("url", r.url), ("output", journal), ("user-agent", r.agent), ("header", s!"Content-Type: {r.type}"),
+      ("header", "Accept: application/json"), ("header", "expect:"), ("data-raw", r.body)] do
+    text := text ++ (← set key value)
+  if let some ca ← env "AUTH_ROUTER_CA_FILE" then text := text ++ (← set "cacert" ca)
+  pure text
+
+def memory : IO UInt32 := Sys.withPage fun page => do
+  Sys.poke page (ByteArray.mk #[109, 0])
+  let fd ← Posix.memfd page 1
+  if Sys.narrowFailed fd then Disk.fail "cannot make a memory file"
+  pure fd
+
+def point (std fd : UInt32) : IO Unit := do let _ ← Disk.check "redirect" (← Sys.call 33 fd.toUSize std.toUSize)
+
+def inherited (fd : UInt32) (yes : Bool) : IO Unit := do
+  let _ ← Sys.call 72 fd.toUSize 2 (if yes then 0 else 1)
+
+abbrev Curl := IO.Process.Child { stdin := .inherit, stdout := .inherit, stderr := .inherit }
+
+structure Running where
+  child : Curl
+  out : UInt32
+
+def spawnCurl (text : String) (keep : UInt32) : IO Running := do
+  let inp ← memory
+  let out ← memory
+  let null := (← Disk.check "open /dev/null" (← Disk.opened "/dev/null" 1)).toUInt32
+  if !(← Sys.writeAll inp text.toUTF8) then Disk.fail "cannot prepare a token request"
+  let _ ← Sys.call 8 inp.toUSize 0 0
+  let old ← [0, 1, 2].mapM fun (std : USize) => do
+    pure (std.toNat.toUInt32, (← Disk.check "keep a stream" (← Sys.call 72 std 1030 10)).toUInt32)
+  try
+    point 0 inp
+    point 1 out
+    point 2 null
+    inherited keep true
+    let child ← IO.Process.spawn
+      { cmd := "curl", args := #["-q", "-K", "-"], stdin := .inherit, stdout := .inherit, stderr := .inherit, setsid := true }
+    pure { child, out }
+  finally
+    inherited keep false
+    for (std, fd) in old do
+      point std fd
+      Sys.closeFd fd
+    Sys.closeFd inp
+    Sys.closeFd null
+
+def finishCurl (r : Running) : IO (UInt32 × Nat) := do
+  let code ← r.child.wait
+  let status ← Files.Disk.readAll (← (do
+    let _ ← Sys.call 8 r.out.toUSize 0 0
+    pure r.out)) .empty
+  Sys.closeFd r.out
+  pure (code, (String.fromUTF8? status).bind (·.toNat?) |>.getD 0)
+
+def base64 (s : String) : ByteArray :=
+  let value (c : Char) : Option Nat :=
+    if c.isUpper then some (c.toNat - 65) else if c.isLower then some (c.toNat - 71)
+    else if c.isDigit then some (c.toNat + 4) else if c == '-' || c == '+' then some 62
+    else if c == '_' || c == '/' then some 63 else none
+  (s.toList.filterMap value |>.foldl (init := (ByteArray.empty, 0, 0)) fun (out, acc, bits) v =>
+    let acc := acc * 64 + v
+    let bits := bits + 6
+    if bits ≥ 8 then (out.push (UInt8.ofNat (acc >>> (bits - 8))), acc % 2 ^ (bits - 8), bits - 8)
+    else (out, acc, bits)).1
+
+def cursorExpiry (access : String) (received : Int) : Int :=
+  let exp := match access.splitOn "." with
+    | [_, claims, _] => ((Json.readBytes (base64 claims)).bind (·.get? "exp")).bind Json.dec?
+    | _ => none
+  match exp with
+  | some d => if 0 ≤ d.floor && d.floor ≤ 253402300799 then d.scaled 1000 - 300000 else received + 3600000
+  | none => received + 3600000
+
+def wholeAt (j : Json) (key : String) : Option Int :=
+  ((j.get? key).bind Json.dec?).bind fun d => if d.scale == 0 then some d.mant else none
+
+def answered (t : Target) (status : Option Nat) (body : ByteArray) (received : Int) (sent : String) (withScope : Bool) : Answered :=
+  match Json.readBytes body with
+  | some j =>
+    let access := j.getStr "access_token"
+    let refresh := j.getStr "refresh_token"
+    let error := j.getStr "error"
+    let logout := t.provider == "cursor" && j.getBool "shouldLogout"
+    let code := status.getD (if access != "" then 200 else if error == "invalid_grant" then 400 else 0)
+    if t.provider == "stencil" && withScope && code == 400 && error == "invalid_scope" then .rescope
+    else match classify code error logout none with
+      | .refused => .refused
+      | .failed => .failed s!"HTTP {code} {error}"
+      | .renewed _ =>
+        if code != 200 && t.provider != "cursor" then .failed s!"HTTP {code}"
+        else if access == "" then .failed "the token reply has no access_token"
+        else if t.kind == .login then
+          match wholeAt j "expires_in" with
+          | some seconds =>
+            if refresh == "" then .failed "the token reply has no refresh_token"
+            else .granted { access, refresh, expires := received + seconds * 1000 }
+          | none => .failed "the token reply has no whole-number expires_in"
+        else
+          .granted {
+            access, refresh := if refresh == "" then sent else refresh,
+            expires := if t.provider == "cursor" then cursorExpiry access received
+              else received + (wholeAt j "expires_in").getD 3600 * 1000 }
+  | none => .failed s!"HTTP {status.getD 0}: invalid JSON"
+
+structure Stored where
+  refresh : String
+  staleAt : Option Int
+
+def stored (dir : String) (t : Target) : IO (Option Stored) := do
+  if t.kind == .login then
+    pure (((← loadLogins dir).find? (·.name == t.name)).map fun l =>
+      { refresh := l.refresh, staleAt := staleAt "anthropic" .login l.access l.expires })
+  else
+    pure (((← loadAuth dir).find? (·.1 == t.name)).map fun (_, e) =>
+      { refresh := e.getStr "refresh", staleAt := staleAt t.provider .oauth (e.getStr "access") (intAt e "expires") })
+
+def save (dir : String) (t : Target) (sent : String) (g : Grant) : IO Bool := do
+  if t.kind == .login then
+    locked dir "logins.lock" do
+      let logins ← loadLogins dir
+      if !logins.any (·.name == t.name) then return false
+      if logins.any fun l => l.name == t.name && l.refresh == sent then
+        saveLogins dir (logins.map fun l =>
+          if l.name == t.name then { l with access := g.access, refresh := g.refresh, expires := g.expires } else l)
+      return true
+  else
+    locked dir "auth.json.lock" do
+      let auth ← loadAuth dir
+      let some (_, entry) := auth.find? (·.1 == t.name) | return false
+      let .obj fields := entry | return false
+      if entry.getStr "refresh" == sent then
+        saveAuth dir (put auth t.name (.obj (put (put (put fields
+          "access" (.str g.access)) "refresh" (.str g.refresh)) "expires" (.num g.expires))))
+      return true
+
+def received (path : String) : IO Int := do
+  let at_ := (← (System.FilePath.mk path).metadata).modified
+  pure (at_.sec * 1000 + Int.ofNat (at_.nsec.toNat / 1000000))
+
+def applyReply (dir : String) (t : Target) (sent : String) (status : Option Nat) (withScope : Bool) : IO Answered := do
+  let journal := s!"{dir}/{journalName t sent}"
+  let some body ← Disk.read journal | return .failed "no reply from the token server"
+  match answered t status body (← received journal) sent withScope with
+  | .granted g =>
+    if ← save dir t sent g then pure (.granted g)
+    else pure (.failed s!"{t.name} was removed while refreshing")
+  | other => pure other
+
+def send (dir : String) (t : Target) (sent : String) (lock : UInt32) (withScope : Bool) : IO Answered := do
+  let journal := s!"{dir}/{journalName t sent}"
+  let text ← config (← request t sent withScope) journal
+  Disk.withFile journal 0x241 fun _ => pure ()
+  let (code, status) ← finishCurl (← spawnCurl text lock)
+  if ← Disk.there journal then
+    Disk.withFile journal 0 (Disk.sync journal)
+    Disk.syncFolder journal
+  if status == 0 then return .failed s!"no reply from the token server (curl exit {code})"
+  applyReply dir t sent (some status) withScope
+
+structure Renewed where
+  result : Renewal
+  why : String := ""
+  token : Option (String × String) := none
+  journal : Option String := none
+
+def outcome (dir : String) (t : Target) (sent : String) (a : Answered) : Renewed :=
+  let journal := some s!"{dir}/{journalName t sent}"
+  match a with
+  | .granted g =>
+    { result := .renewed (staleAt t.provider t.kind g.access g.expires), token := some (sent, g.refresh), journal }
+  | .refused => { result := .refused, journal }
+  | .failed why => { result := .failed, why, journal }
+  | .rescope => { result := .failed, why := "invalid_scope", journal }
+
+def renew (dir : String) (t : Target) (lock : UInt32) (now : Int) : IO Renewed := do
+  let some first ← stored dir t | return { result := .failed, why := s!"{t.name} was removed while waiting to refresh" }
+  if ← Disk.there s!"{dir}/{journalName t first.refresh}" then
+    match ← applyReply dir t first.refresh none false with
+    | .refused => return outcome dir t first.refresh .refused
+    | _ => Disk.remove s!"{dir}/{journalName t first.refresh}"
+  let some have_ ← stored dir t | return { result := .failed, why := s!"{t.name} was removed while waiting to refresh" }
+  if !(have_.staleAt.any (· ≤ now)) then
+    return { result := .renewed have_.staleAt, token := some (first.refresh, have_.refresh) }
+  if have_.refresh == "" then return { result := .failed, why := s!"{t.name} has expired and has no refresh token" }
+  match ← send dir t have_.refresh lock true with
+  | .rescope => return outcome dir t have_.refresh (← send dir t have_.refresh lock false)
+  | a => return outcome dir t have_.refresh a
+
+end Daemon

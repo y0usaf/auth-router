@@ -173,7 +173,7 @@ def run1 (s : State) (who : Caller) (now : Int) : Cmd → State × List Output
       (holding s now (holdOf (resolve s.pool id) "" (now + cooldown) (orgKind (resolve s.pool id))), [])
     else (s, [])
   | .noModel id model =>
-    if model == "" then (s, [])
+    if model == "" || s.missing.contains ⟨resolve s.pool id, model⟩ then (s, [])
     else ({ s with missing := ⟨resolve s.pool id, model⟩ :: s.missing }, [])
   | .forget id => (forgetId s now id, [])
   | .enableGoogle => ({ s with holds := enable s.holds now }, [])
