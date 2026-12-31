@@ -24,9 +24,22 @@ Each `antigravity-acp` account is its own native `agy acp --gemini-dir <dir>` in
 
 `auth-router login antigravity-acp <name>` runs `${AGY_BIN:-agy} acp --gemini-dir <dir> --login` with `SSH_TTY=agy-acp-file-auth` (so agy keeps its OAuth token in `<dir>/antigravity-cli/antigravity-oauth-token` instead of the shared keyring) and without `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_QUOTA_PROJECT`, `GEMINI_API_KEY` or `GOOGLE_API_KEY`. auth-router never reads, copies or stores that token; it records only the account's email in `<dir>/crest-login.json`. An account is routable once both files exist, and `token antigravity-acp <model>` answers with its `acp_dir`, rotating and cooling like any other credential.
 
-`--only <provider>:<name>` (`only` on the wire) limits that provider's candidates on `token` and `route` to one credential, so an account that is cooling down is never swapped for another account of the same provider; credentials of other providers in a `route` chain stay as they are.
+`--only <provider>:<name>` (`only` on the wire) limits that provider's candidates on `token` and `route` to one credential, so an account that is cooling down is never swapped for another account of the same provider; credentials of other providers in a `route` chain stay as they are. An `--only` entry that names no stored credential (or, on `token`, a credential of another provider) is an error.
 
-On `token`, `--only` may name an ordered list, `antigravity-acp:agy2,antigravity-acp:agy1`: the first credential that can serve wins, and the walk moves to the next one only while the earlier one is held by an ordinary usage-limit cooldown. A credential held as disabled (`cool <id> [model] <duration> --reason disabled`, `"reason": "disabled"` on the wire, for an account the provider has shut off) stops the walk: the reply is held with `"reason": "disabled"` and `held_id`, so callers go to another provider instead of another account. On an `antigravity-acp` account that hold has no end time, whatever duration was sent: while it stands every `antigravity-acp` request is refused as disabled, through any account, model or socket, and `forget`, cooldowns and new logins leave it. Only `auth-router enable google` ends it, for all Google accounts at once; no bot runs it without y0usaf's explicit yes, and the restricted socket refuses it. A credential that is not signed in also stops the walk.
+On `token`, `--only` may name an ordered list, `antigravity-acp:agy2,antigravity-acp:agy1`: the first credential that can serve wins, and the walk moves to the next one only while the earlier one is held by an ordinary usage-limit cooldown. A credential held as disabled (`cool <id> [model] <duration> --reason disabled`, `"reason": "disabled"` on the wire, for an account the provider has shut off) stops the walk: the reply is held with `"reason": "disabled"` and `held_id`, so callers go to another provider instead of another account. A credential that is not signed in also stops the walk.
+
+## One Google rule
+
+Only a usage limit (429) may move a call from one Google login to another, across `antigravity-acp`, `google-antigravity` and `google-gemini-cli`. Anything else stops all three: the call goes to a non-Google candidate of a `route` chain or gets an error. API keys are not stopped.
+
+| Trigger on one Google login | Google stays stopped until |
+| --- | --- |
+| refused login (`invalid_grant`) | it is signed in again or removed; `enable google` refuses meanwhile |
+| disabled hold, which has no end time whatever duration was sent | `auth-router enable google`; no bot runs it without y0usaf's explicit yes, and the restricted socket refuses it |
+| 402 | the hold ends |
+| 404 `model_not_found` (for requests naming that model only) | the login is signed in again, removed or forgotten |
+
+`status` and `atop` show each Google login as `stopped` or `needs sign-in` meanwhile.
 
 ## Build and check
 

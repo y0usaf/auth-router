@@ -40,8 +40,8 @@ typedef struct {
     int64_t ready_cnt;
     bool acp_unsigned;
     bool disabled;
+    google_why_t stop;
     char held_id[128];
-    char refused_id[128];
 } policy_res_t;
 
 bool policy_route(const route_req_t *req, policy_res_t *out, char *err, size_t err_n);

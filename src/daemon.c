@@ -242,11 +242,53 @@ static bool sign_in_health(const char *id, const char *refresh, char *health, si
     return refused;
 }
 
+static void append_part(char *out, size_t n, const char *part) {
+    size_t len = strlen(out);
+    snprintf(out + len, n - len, "%s%s", len ? "; " : "", part);
+}
+
+static bool google_health(const cred_list_t *pool, const hold_list_t *holds, const unavail_list_t *unavail,
+                          const char *id, int64_t now, char *health, size_t n) {
+    const cred_t *c = auth_cred_by_id(pool, id);
+    if (!c || !auth_google_login(c)) return false;
+    if (strcmp(c->kind, "acp") == 0 && !c->ready) {
+        snprintf(health, n, "needs sign-in");
+        return true;
+    }
+    google_stop_t stop = {0};
+    auth_google_stop(pool, holds, unavail, NULL, now, &stop);
+    if (stop.why == GOOGLE_RUNS) return false;
+    if (c->refused) return true;
+    bool own = strcmp(stop.id, id) == 0;
+    if (stop.why == GOOGLE_DISABLED) {
+        if (auth_disabled_hold(holds, id, now, NULL)) snprintf(health, n, "stopped: %s", AUTH_ENABLE_NOTE);
+        else snprintf(health, n, "stopped: %s is %s", stop.id, AUTH_ENABLE_NOTE);
+    } else if (stop.why == GOOGLE_REFUSED) {
+        snprintf(health, n, "stopped: %s needs sign-in", stop.id);
+    } else if (stop.why == GOOGLE_HELD) {
+        char span[64];
+        auth_span(stop.until - now, span, sizeof(span));
+        snprintf(health, n, "stopped: %s%scall refused (402/403), ends in %s", own ? "" : stop.id, own ? "" : " ", span);
+    } else {
+        if (strcmp(health, "ready") == 0) health[0] = '\0';
+        for (size_t i = 0; i < unavail->len; i++) {
+            const unavail_t *u = &unavail->items[i];
+            const cred_t *by = auth_cred_by_id(pool, u->id);
+            if (!auth_google_account(u->id) || (by && !auth_google_login(by))) continue;
+            char part[256];
+            snprintf(part, sizeof(part), "%s stopped: model_not_found on %s", u->model, u->id);
+            append_part(health, n, part);
+        }
+    }
+    return true;
+}
+
 static jval_t *build_status_or_list(bool include_holds, char *err, size_t err_n) {
     login_list_t logins = {0};
     hold_list_t holds = {0};
     unavail_list_t unavail = {0};
     str_list_t order = {0};
+    cred_list_t pool = {0};
     jval_t *keys = NULL;
     jval_t *res = NULL;
 
@@ -255,6 +297,7 @@ static jval_t *build_status_or_list(bool include_holds, char *err, size_t err_n)
     if (!auth_models(&unavail, err, err_n)) goto done;
     if (!auth_names(&order, err, err_n)) goto done;
     if (!ak_read(&keys, err, err_n)) goto done;
+    if (!auth_credentials(&pool, err, err_n)) goto done;
 
     int64_t now = now_ms();
     res = make_ok();
@@ -305,9 +348,10 @@ static jval_t *build_status_or_list(bool include_holds, char *err, size_t err_n)
             if (!*type) type = "api_key";
             char id[256];
             auth_credential_id(prov, name, id, sizeof(id));
-            char health[128];
+            char health[512];
             auth_health(id, &holds, now, health, sizeof(health));
             bool refused = strcmp(type, "oauth") == 0 && sign_in_health(id, j_str_at(entry, "refresh"), health, sizeof(health));
+            bool stopped = google_health(&pool, &holds, &unavail, id, now, health, sizeof(health));
 
             jval_t *item = j_obj();
             j_obj_set(item, "name", j_str(name));
@@ -315,6 +359,7 @@ static jval_t *build_status_or_list(bool include_holds, char *err, size_t err_n)
             j_obj_set(item, "kind", j_str(type));
             j_obj_set(item, "id", j_str(id));
             j_obj_set(item, "health", j_str(health));
+            if (stopped) j_obj_set(item, "stopped", j_str(health));
             if (strcmp(type, "api_key") == 0) {
                 char masked[64];
                 ak_mask(j_str_at(entry, "key"), masked, sizeof(masked));
@@ -337,6 +382,7 @@ static jval_t *build_status_or_list(bool include_holds, char *err, size_t err_n)
                 const char *st = "expired";
                 if (acc[0] && (exp == 0 || exp > now)) st = "ok";
                 else if (ref[0]) st = "expired-refreshable";
+                if (stopped) st = "stopped";
                 if (refused) st = "needs-sign-in";
                 jval_t *li = j_obj();
                 j_obj_set(li, "name", j_str(name));
@@ -367,7 +413,7 @@ static jval_t *build_status_or_list(bool include_holds, char *err, size_t err_n)
             j_obj_set(ho, "model", j_str(holds.items[i].model));
             j_obj_set(ho, "until", j_int(holds.items[i].until));
             j_obj_set(ho, "remaining_ms", j_int(holds.items[i].until - now));
-            j_obj_set(ho, "reason", j_str(holds.items[i].disabled ? "disabled" : "limit"));
+            j_obj_set(ho, "reason", j_str(holds.items[i].disabled ? "disabled" : holds.items[i].stop ? "stop" : "limit"));
             j_arr_push(harr, ho);
         }
         disabled_note_t note = {0};
@@ -389,6 +435,7 @@ static jval_t *build_status_or_list(bool include_holds, char *err, size_t err_n)
     }
 
 done:
+    cred_list_free(&pool);
     j_free(keys);
     str_list_free(&order);
     unavail_list_free(&unavail);
@@ -459,6 +506,33 @@ static bool parse_routes_from_req(const jval_t *req, route_cand_t **out_routes, 
     return true;
 }
 
+static bool only_known(const jval_t *req, const route_cand_t *routes, const cred_list_t *pool, char *err, size_t err_n) {
+    const jval_t *only = j_obj_get(req, "only");
+    if (!only || only->type == J_NULL || (only->type == J_STR && !only->s[0])) return true;
+    if (only->type != J_STR) {
+        snprintf(err, err_n, "only must be a string");
+        return false;
+    }
+    bool any = false;
+    bool token = strcmp(j_str_at(req, "op"), "token") == 0;
+    for (const char *p = only->s; *p;) {
+        size_t len = strcspn(p, ",");
+        if (len) {
+            char id[256];
+            snprintf(id, sizeof(id), "%.*s", (int)len, p);
+            const cred_t *c = len < sizeof(id) ? auth_cred_by_id(pool, id) : NULL;
+            if (!c || (token && strcmp(c->provider, routes[0].provider) != 0)) {
+                snprintf(err, err_n, "--only: no %.100s login '%.200s'; use <provider>:<name>", token ? routes[0].provider : "such", id);
+                return false;
+            }
+            any = true;
+        }
+        p += len + (p[len] == ',');
+    }
+    if (!any) snprintf(err, err_n, "--only names no login; use <provider>:<name>");
+    return any;
+}
+
 static bool eval_route_plan(const jval_t *req,
                             bool restricted,
                             policy_res_t *pres_out,
@@ -486,6 +560,8 @@ static bool eval_route_plan(const jval_t *req,
         !auth_models(&unavail, err, err_n)) {
         goto done;
     }
+
+    if (!only_known(req, routes, &ordered_creds, err, err_n)) goto done;
 
     int64_t now = now_ms();
     int64_t req_now = 0;
@@ -620,12 +696,12 @@ static jval_t *build_route_response(const policy_res_t *pres, const cred_t *cred
         j_obj_set(res, "retry", j_int(0));
         return res;
     }
-    if (!pres->has_selected && pres->refused_id[0]) {
+    if (!pres->has_selected && pres->stop == GOOGLE_REFUSED) {
         char msg[512];
-        snprintf(msg, sizeof(msg), "%s: Google refused this login (invalid_grant), which can mean a ban; no other Google account is used until it is signed in again or removed", pres->refused_id);
+        snprintf(msg, sizeof(msg), "%s: Google refused this login (invalid_grant), which can mean a ban; no other Google account is used until it is signed in again or removed", pres->held_id);
         jval_t *res = make_err(msg);
         j_obj_set(res, "reason", j_str("sign_in"));
-        j_obj_set(res, "held_id", j_str(pres->refused_id));
+        j_obj_set(res, "held_id", j_str(pres->held_id));
         j_obj_set(res, "http_status", j_int(pres->http_status));
         j_obj_set(res, "retry_ms", j_int(0));
         j_obj_set(res, "retry", j_int(0));
@@ -650,7 +726,7 @@ static jval_t *build_route_response(const policy_res_t *pres, const cred_t *cred
             j_obj_set(res, "reason", j_str("disabled"));
             disabled_note_t note = {0};
             hold_list_t held = {0};
-            bool noted = strncmp(pres->held_id, ACP_PROVIDER ":", sizeof(ACP_PROVIDER)) == 0 &&
+            bool noted = auth_google_account(pres->held_id) &&
                          auth_holds(&held, err, err_n) && auth_google_note(&held, &note);
             hold_list_free(&held);
             j_obj_set(res, "held_id", j_str(noted ? note.id : pres->held_id));
@@ -658,6 +734,14 @@ static jval_t *build_route_response(const policy_res_t *pres, const cred_t *cred
                 j_obj_set(res, "held_by", j_str(note.by));
                 j_obj_set(res, "held_at", j_int(note.at));
             }
+        } else if (pres->stop == GOOGLE_HELD || pres->stop == GOOGLE_NO_MODEL) {
+            bool held = pres->stop == GOOGLE_HELD;
+            char msg[256];
+            snprintf(msg, sizeof(msg), "%s: Google %s; no other Google account is used", pres->held_id,
+                     held ? "refused the call (402/403)" : "answered model_not_found");
+            j_obj_set(res, "error", j_str(msg));
+            j_obj_set(res, "reason", j_str(held ? "refused_call" : "model_not_found"));
+            j_obj_set(res, "held_id", j_str(pres->held_id));
         }
     }
     return res;

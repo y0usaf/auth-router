@@ -248,7 +248,7 @@ static bool parse_route_flag(const char *flag, const char *val, route_opts_t *o)
     if (strcmp(flag, "--prefer") == 0) o->prefer = val;
     else if (strcmp(flag, "--top") == 0) o->top = val;
     else if (strcmp(flag, "--rotate-from") == 0) o->rot = val;
-    else if (strcmp(flag, "--only") == 0) o->only = val;
+    else if (strcmp(flag, "--only") == 0 && val[0]) o->only = val;
     else if (strcmp(flag, "--now-ms") == 0) str_to_i64(val, &o->now_ms);
     else return false;
     return true;
@@ -344,7 +344,7 @@ static bool cmd_json_dispatch(int argc, char **argv, const char *sock_path, bool
                 j_obj_set(req, "duration", j_str(argv[3]));
             }
         }
-    } else if (strcmp(sub, "token") == 0 && argc >= 2) {
+    } else if (strcmp(sub, "token") == 0 && argc >= 2 && argc <= 3 && argv[argc - 1][0] != '-') {
         j_obj_set(req, "op", j_str("token"));
         j_obj_set(req, "provider", j_str(argv[1]));
         j_obj_set(req, "model", j_str(argc >= 3 ? argv[2] : ""));
@@ -653,6 +653,10 @@ int main(int argc, char **argv) {
                 i++;
             } else if (strcmp(rest_v[i], "--json") == 0) {
                 o.json = true;
+            } else if (rest_v[i][0] == '-') {
+                snprintf(err, sizeof(err), "unknown or incomplete option: %.100s", rest_v[i]);
+                fail(err);
+                return 1;
             } else if (!prov) {
                 prov = rest_v[i];
             } else if (!model[0]) {
@@ -701,6 +705,11 @@ int main(int argc, char **argv) {
                 i++;
             } else if (strcmp(rest_v[i], "--json") == 0) {
                 o.json = true;
+            } else if (rest_v[i][0] == '-') {
+                j_free(rarr);
+                snprintf(err, sizeof(err), "unknown or incomplete option: %.100s", rest_v[i]);
+                fail(err);
+                return 1;
             } else {
                 char p[128], m[128];
                 if (!parse_route_spec(rest_v[i], p, sizeof(p), m, sizeof(m))) {

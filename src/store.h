@@ -32,6 +32,7 @@ typedef struct {
     int64_t until;
     bool reset;
     bool disabled;
+    bool stop;
 } hold_t;
 
 typedef struct {
@@ -71,6 +72,20 @@ typedef struct {
     size_t len;
     size_t cap;
 } str_list_t;
+
+typedef enum {
+    GOOGLE_RUNS = 0,
+    GOOGLE_DISABLED,
+    GOOGLE_REFUSED,
+    GOOGLE_HELD,
+    GOOGLE_NO_MODEL
+} google_why_t;
+
+typedef struct {
+    google_why_t why;
+    char id[128];
+    int64_t until;
+} google_stop_t;
 
 typedef struct {
     char *k;
@@ -114,6 +129,9 @@ bool ak_set_named(const char *provider, const char *name, const char *key, char 
 
 bool auth_holds(hold_list_t *out, char *err, size_t err_n);
 bool auth_google_account(const char *id);
+bool auth_google_login(const cred_t *c);
+const cred_t *auth_cred_by_id(const cred_list_t *pool, const char *id);
+void auth_google_stop(const cred_list_t *pool, const hold_list_t *holds, const unavail_list_t *unavail, const char *model, int64_t now, google_stop_t *out);
 bool auth_refused(const char *id, const char *refresh, bool *out, char *err, size_t err_n);
 bool auth_refuse(const char *id, const char *refresh, char *err, size_t err_n);
 bool auth_limit(const char *id, const char *model, int status, const kv_t *headers, size_t hcnt, int64_t cooldown_ms, bool *limited_out, char *err, size_t err_n);

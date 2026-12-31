@@ -56,19 +56,16 @@ void hold_list_free(hold_list_t *h) {
     memset(h, 0, sizeof(*h));
 }
 
-static void hold_list_push(hold_list_t *h, const char *id, const char *model, int64_t until, bool reset, bool disabled) {
+static void hold_list_push(hold_list_t *h, hold_t item) {
     if (h->len == h->cap) {
         size_t ncap = h->cap ? h->cap * 2 : 8;
         h->items = realloc(h->items, ncap * sizeof(hold_t));
         if (!h->items) abort();
         h->cap = ncap;
     }
-    h->items[h->len].id = xstrdup(id);
-    h->items[h->len].model = xstrdup(model);
-    h->items[h->len].until = until;
-    h->items[h->len].reset = reset;
-    h->items[h->len].disabled = disabled;
-    h->len++;
+    item.id = xstrdup(item.id);
+    item.model = xstrdup(item.model);
+    h->items[h->len++] = item;
 }
 
 void unavail_list_free(unavail_list_t *u) {
@@ -582,13 +579,54 @@ static bool auth_reset(const kv_t *headers, size_t hcnt, int64_t now, int64_t *o
     return false;
 }
 
-static bool google_id(const char *id) {
-    size_t n = strlen(ACP_PROVIDER);
-    return strncmp(id, ACP_PROVIDER, n) == 0 && (id[n] == ':' || id[n] == '\0');
+bool auth_google_account(const char *id) {
+    static const char *const providers[] = {ACP_PROVIDER, "google-antigravity", "google-gemini-cli"};
+    for (size_t i = 0; i < sizeof(providers) / sizeof(providers[0]); i++) {
+        size_t n = strlen(providers[i]);
+        if (strncmp(id, providers[i], n) == 0 && (id[n] == ':' || id[n] == '\0')) return true;
+    }
+    return false;
 }
 
-bool auth_google_account(const char *id) {
-    return google_id(id) || strncmp(id, "google-", 7) == 0;
+bool auth_google_login(const cred_t *c) {
+    return auth_google_account(c->provider) && strcmp(c->kind, "api_key") != 0;
+}
+
+const cred_t *auth_cred_by_id(const cred_list_t *pool, const char *id) {
+    for (size_t i = 0; pool && i < pool->len; i++) {
+        if (strcmp(pool->items[i].id, id) == 0) return &pool->items[i];
+    }
+    return NULL;
+}
+
+static void google_take(google_stop_t *out, google_why_t why, const char *id, int64_t until) {
+    if (out->why != GOOGLE_RUNS && out->why <= why) return;
+    out->why = why;
+    out->until = until;
+    snprintf(out->id, sizeof(out->id), "%s", id);
+}
+
+static bool google_hold_id(const cred_list_t *pool, const char *id) {
+    const cred_t *c = auth_cred_by_id(pool, id);
+    return auth_google_account(id) && (!c || auth_google_login(c));
+}
+
+void auth_google_stop(const cred_list_t *pool, const hold_list_t *holds, const unavail_list_t *unavail, const char *model, int64_t now, google_stop_t *out) {
+    for (size_t i = 0; holds && i < holds->len; i++) {
+        const hold_t *h = &holds->items[i];
+        bool lasting = h->until == AUTH_UNTIL_ENABLED;
+        if ((!lasting && (!h->stop || h->until <= now)) || !google_hold_id(pool, h->id)) continue;
+        google_take(out, lasting ? GOOGLE_DISABLED : GOOGLE_HELD, h->id, h->until);
+    }
+    for (size_t i = 0; pool && i < pool->len; i++) {
+        const cred_t *c = &pool->items[i];
+        if (c->refused && auth_google_login(c)) google_take(out, GOOGLE_REFUSED, c->id, 0);
+    }
+    for (size_t i = 0; unavail && i < unavail->len; i++) {
+        const unavail_t *u = &unavail->items[i];
+        if (model && strcmp(u->model, model) != 0) continue;
+        if (google_hold_id(pool, u->id)) google_take(out, GOOGLE_NO_MODEL, u->id, 0);
+    }
 }
 
 bool auth_refused(const char *id, const char *refresh, bool *out, char *err, size_t err_n) {
@@ -662,8 +700,8 @@ bool auth_holds(hold_list_t *out, char *err, size_t err_n) {
             int64_t u = 0;
             if (fc == 4 && str_to_i64(fields[2], &u)) {
                 bool disabled = strcmp(fields[3], "disabled") == 0;
-                bool lasting = disabled && google_id(fields[0]);
-                hold_list_push(out, fields[0], lasting ? "" : fields[1], lasting ? AUTH_UNTIL_ENABLED : u, strcmp(fields[3], "reset") == 0, disabled);
+                bool lasting = disabled && auth_google_account(fields[0]);
+                hold_list_push(out, (hold_t){fields[0], lasting ? "" : fields[1], lasting ? AUTH_UNTIL_ENABLED : u, strcmp(fields[3], "reset") == 0, disabled, strcmp(fields[3], "stop") == 0});
             }
         }
         if (!nl) break;
@@ -681,7 +719,7 @@ static bool write_holds(const hold_list_t *holds, char *err, size_t err_n) {
                   holds->items[i].id,
                   holds->items[i].model,
                   (long long)holds->items[i].until,
-                  holds->items[i].disabled ? "disabled" : holds->items[i].reset ? "reset" : "cool");
+                  holds->items[i].disabled ? "disabled" : holds->items[i].stop ? "stop" : holds->items[i].reset ? "reset" : "cool");
     }
     bool ok = state_write_text("/limits", sb.data, sb.len, err, err_n);
     sb_free(&sb);
@@ -723,14 +761,20 @@ bool auth_google_note(const hold_list_t *holds, disabled_note_t *out) {
     if (ok) {
         snprintf(out->id, sizeof(out->id), "%s", fields[0]);
         snprintf(out->by, sizeof(out->by), "%s", fields[1]);
-        ok = google_id(out->id) && auth_disabled_hold(holds, out->id, now_ms(), NULL);
+        ok = auth_google_account(out->id) && auth_disabled_hold(holds, out->id, now_ms(), NULL);
     }
     free(text);
     return ok;
 }
 
-static bool record_hold(const char *id, const char *model, const char *by, int64_t now, int64_t until, bool has_reset, bool disabled, char *err, size_t err_n) {
-    if (disabled && google_id(id)) {
+static bool same_slot(const hold_t *h, const char *id, const char *model) {
+    return strcmp(h->id, id) == 0 && strcmp(h->model, model) == 0;
+}
+
+static bool record_hold(const char *id, const char *model, const char *by, int64_t now, int64_t until, bool has_reset, bool disabled, bool usage, char *err, size_t err_n) {
+    bool stop = !disabled && !usage && auth_google_account(id);
+    if (stop) model = "";
+    if (disabled && auth_google_account(id)) {
         until = AUTH_UNTIL_ENABLED;
         model = "";
     }
@@ -747,25 +791,27 @@ static bool record_hold(const char *id, const char *model, const char *by, int64
         hold_list_t active = {0};
         bool keep_existing = false;
         for (size_t i = 0; i < cur.len; i++) {
-            if (cur.items[i].until > now) {
-                hold_list_push(&active, cur.items[i].id, cur.items[i].model, cur.items[i].until, cur.items[i].reset, cur.items[i].disabled);
-                if (!disabled && cur.items[i].disabled && strcmp(cur.items[i].id, id) == 0 && strcmp(cur.items[i].model, model) == 0) {
-                    keep_existing = true;
-                }
-                if (!has_reset && (!disabled || cur.items[i].disabled) && strcmp(cur.items[i].id, id) == 0 && strcmp(cur.items[i].model, model) == 0 && cur.items[i].until > until) {
-                    keep_existing = true;
-                }
+            const hold_t *h = &cur.items[i];
+            if (h->until <= now) continue;
+            hold_list_push(&active, *h);
+            if (!same_slot(h, id, model)) continue;
+            if (!disabled && h->disabled) {
+                keep_existing = true;
+            } else if (stop) {
+                if (h->until > until) until = h->until;
+            } else if (!disabled && h->stop) {
+                keep_existing = true;
+            } else if (!has_reset && (!disabled || h->disabled) && h->until > until) {
+                keep_existing = true;
             }
         }
         if (keep_existing) {
             ok = write_holds(&active, err, err_n);
         } else {
             hold_list_t next = {0};
-            hold_list_push(&next, id, model, until, has_reset, disabled);
+            hold_list_push(&next, (hold_t){(char *)id, (char *)model, until, has_reset, disabled, stop});
             for (size_t i = 0; i < active.len; i++) {
-                if (!(strcmp(active.items[i].id, id) == 0 && strcmp(active.items[i].model, model) == 0)) {
-                    hold_list_push(&next, active.items[i].id, active.items[i].model, active.items[i].until, active.items[i].reset, active.items[i].disabled);
-                }
+                if (!same_slot(&active.items[i], id, model)) hold_list_push(&next, active.items[i]);
             }
             ok = write_holds(&next, err, err_n);
             hold_list_free(&next);
@@ -789,7 +835,7 @@ bool auth_limit(const char *id, const char *model, int status, const kv_t *heade
     int64_t until = now + cooldown_ms;
     bool has_reset = auth_reset(headers, hcnt, now, &until);
     if (until > now + AUTH_MAX_COOLDOWN_MS) until = now + AUTH_MAX_COOLDOWN_MS;
-    bool ok = record_hold(id, model ? model : "", NULL, now, until, has_reset, false, err, err_n);
+    bool ok = record_hold(id, model ? model : "", NULL, now, until, has_reset, false, status == 429, err, err_n);
     if (ok) *limited_out = true;
     return ok;
 }
@@ -801,7 +847,7 @@ bool auth_disable(const char *id, const char *model, const char *by, int64_t coo
         return false;
     }
     int64_t now = now_ms();
-    return record_hold(id, model ? model : "", by, now, now + cooldown_ms, false, true, err, err_n);
+    return record_hold(id, model ? model : "", by, now, now + cooldown_ms, false, true, false, err, err_n);
 }
 
 bool auth_disabled_hold(const hold_list_t *holds, const char *id, int64_t now, int64_t *until_out) {
@@ -834,7 +880,7 @@ bool auth_oauth_disallowed(const char *id, int status, const char *body, int64_t
     j_free(root);
     if (!match) return true;
     int64_t now = now_ms();
-    bool ok = record_hold(id, "", NULL, now, now + cooldown_ms, false, false, err, err_n);
+    bool ok = record_hold(id, "", NULL, now, now + cooldown_ms, false, false, false, err, err_n);
     if (ok) *disallowed_out = true;
     return ok;
 }
@@ -930,7 +976,7 @@ bool auth_forget(const char *id, char *err, size_t err_n) {
         hold_list_t next = {0};
         for (size_t i = 0; i < cur.len; i++) {
             if (cur.items[i].until > now && (strcmp(cur.items[i].id, id) != 0 || cur.items[i].until == AUTH_UNTIL_ENABLED)) {
-                hold_list_push(&next, cur.items[i].id, cur.items[i].model, cur.items[i].until, cur.items[i].reset, cur.items[i].disabled);
+                hold_list_push(&next, cur.items[i]);
             }
         }
         ok = write_holds(&next, err, err_n);
@@ -943,7 +989,22 @@ bool auth_forget(const char *id, char *err, size_t err_n) {
     return auth_model_update(id, "", false, err, err_n);
 }
 
+static bool google_signed_in(char *err, size_t err_n) {
+    cred_list_t creds = {0};
+    if (!auth_credentials(&creds, err, err_n)) return false;
+    bool ok = true;
+    for (size_t i = 0; ok && i < creds.len; i++) {
+        const cred_t *c = &creds.items[i];
+        if (!c->refused || !auth_google_login(c)) continue;
+        snprintf(err, err_n, "%.100s: Google refused this login (invalid_grant), so Google stays stopped; sign it in again (auth-router login %.40s %.60s) or remove it (auth-router remove %.60s)", c->id, c->provider, c->name, c->name);
+        ok = false;
+    }
+    cred_list_free(&creds);
+    return ok;
+}
+
 bool auth_enable_google(str_list_t *ended, char *err, size_t err_n) {
+    if (!google_signed_in(err, err_n)) return false;
     int fd = -1;
     if (!state_lock("/logins.lock", &fd, err, err_n)) return false;
     hold_list_t cur = {0};
@@ -955,7 +1016,7 @@ bool auth_enable_google(str_list_t *ended, char *err, size_t err_n) {
             if (cur.items[i].until == AUTH_UNTIL_ENABLED) {
                 if (!str_list_has(ended, cur.items[i].id)) str_list_push(ended, cur.items[i].id);
             } else if (cur.items[i].until > now) {
-                hold_list_push(&next, cur.items[i].id, cur.items[i].model, cur.items[i].until, cur.items[i].reset, cur.items[i].disabled);
+                hold_list_push(&next, cur.items[i]);
             }
         }
         if (ended->len) ok = write_holds(&next, err, err_n);
@@ -1002,6 +1063,8 @@ hold_t auth_hold_for(const char *id, const char *model, const hold_list_t *holds
     acc.model = "";
     acc.until = auth_reading(id, model);
     acc.reset = true;
+    acc.disabled = false;
+    acc.stop = false;
     for (size_t i = 0; i < holds->len; i++) {
         if (strcmp(holds->items[i].id, id) == 0 &&
             (holds->items[i].model[0] == '\0' || strcmp(holds->items[i].model, model) == 0)) {
@@ -1030,7 +1093,7 @@ void auth_rest(const hold_t *h, int64_t now, char *out, size_t n) {
     }
     char span[64];
     auth_span(h->until - now, span, sizeof(span));
-    snprintf(out, n, "%s%s", h->reset ? "limited, resets in " : "cooling ", span);
+    snprintf(out, n, "%s%s", h->stop ? "stopped: call refused (402/403), ends in " : h->reset ? "limited, resets in " : "cooling ", span);
 }
 
 void auth_health(const char *id, const hold_list_t *holds, int64_t now, char *out, size_t n) {

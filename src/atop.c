@@ -263,6 +263,16 @@ static jval_t *fetch(const char *sock_path, bool force_direct, char *err, size_t
     jval_t *status = request(sock_path, force_direct, "status", 1000, status_err, sizeof(status_err));
     const jval_t *holds = j_obj_get(status, "holds");
     if (holds && holds->type == J_ARR) j_obj_set(resp, "holds", j_clone(holds));
+    const jval_t *creds = j_obj_get(status, "credentials");
+    const jval_t *accs = j_obj_get(resp, "accounts");
+    for (size_t i = 0; accs && accs->type == J_ARR && i < accs->arr_len; i++) {
+        for (size_t k = 0; creds && creds->type == J_ARR && k < creds->arr_len; k++) {
+            const char *stopped = j_str_at(creds->arr[k], "stopped");
+            if (stopped[0] && strcmp(j_str_at(creds->arr[k], "id"), j_str_at(accs->arr[i], "id")) == 0) {
+                j_obj_set(accs->arr[i], "stopped", j_str(stopped));
+            }
+        }
+    }
     j_free(status);
     return resp;
 }
@@ -280,6 +290,7 @@ static const char *hold_detail(const jval_t *hold, const jval_t *account, int64_
         return AUTH_ENABLE_NOTE;
     }
     fmt_left(until - now, left, left_n);
+    if (strcmp(j_str_at(hold, "reason"), "stop") == 0) return "stopped";
     return strcmp(j_str_at(hold, "reason"), "disabled") == 0 ? "disabled" : "cooldown";
 }
 
@@ -408,6 +419,12 @@ static size_t build_lines(const jval_t *resp, line_t *lines, size_t max, int64_t
             if (!same_provider(accs->arr[p], a)) continue;
             size_t first = n;
             n = account_lines(a, lines, n, max, now);
+            if (j_str_at(a, "stopped")[0] && n < max) {
+                line_t *l = &lines[n++];
+                memset(l, 0, sizeof(*l));
+                snprintf(l->win, sizeof(l->win), "stopped");
+                clean_copy(l->note, sizeof(l->note), j_str_at(a, "stopped"));
+            }
             for (size_t h = 0; holds && holds->type == J_ARR && h < holds->arr_len && n < max; h++) {
                 char model[48], left[48];
                 const char *reason = hold_detail(holds->arr[h], a, now, model, sizeof(model), left, sizeof(left));
@@ -894,6 +911,13 @@ static void build_model(const jval_t *resp, int64_t now, bool expanded) {
             if (!same_provider(head, a)) continue;
             int r0 = g_nrows;
             char info[112] = "";
+            if (j_str_at(a, "stopped")[0]) {
+                row_t *r = row_new(R_TEXT);
+                if (r) {
+                    clean_copy(r->text, sizeof(r->text), j_str_at(a, "stopped"));
+                    r->err = true;
+                }
+            }
             account_rows(b, a, now, expanded, grouped, info, sizeof(info));
             const jval_t *holds = j_obj_get(resp, "holds");
             for (size_t h = 0; holds && holds->type == J_ARR && h < holds->arr_len; h++) {

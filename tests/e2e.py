@@ -3144,7 +3144,7 @@ def test_only_bare_id_never_another(bin_path, tmp_dir):
             got = r.ask("deepseek", "--only", "deepseek", "--prefer", "other")
             assert (got["login_id"], got["key"]) == ("deepseek", "sk-main"), got
             got = r.ask("xai", "--only", "xai")
-            assert got["http_status"] == 404 and got["login_id"] == "" and "sk-x1" not in json.dumps(got), got
+            assert got["ok"] is False and "--only" in got["error"] and "sk-x1" not in json.dumps(got), got
             r.cli("cool", "deepseek", "10m")
             got = r.ask("deepseek", "--only", "deepseek")
             assert got["http_status"] == 429 and got["login_id"] == "" and "sk-other" not in json.dumps(got), got
@@ -3310,6 +3310,188 @@ def test_google_invalid_grant_stops(bin_path, tmp_dir):
     print("PASS a refused Google login stops with an error and never falls through to another Google account")
 
 
+GOOGLE = ("google-antigravity", "google-gemini-cli", "antigravity-acp")
+GOOGLE_LOGINS = {"google-antigravity": ("ag1", "ag2"), "google-gemini-cli": ("gc1", "gc2"), "antigravity-acp": ("agy1", "agy2")}
+
+
+def google_router(bin_path, tmp_dir, name, daemon):
+    creds = {"k": {"provider": "anthropic", "type": "api_key", "key": "sk-claude"}}
+    for provider, names in GOOGLE_LOGINS.items():
+        for n in names:
+            if provider == "antigravity-acp":
+                creds[n] = {"provider": provider, "type": "acp"}
+            else:
+                creds[n] = {"provider": provider, "type": "oauth", "access": f"old-{n}", "refresh": f"ref-{n}", "expires": FAR}
+    r = FakeRouter(bin_path, tmp_dir, name, daemon, creds=creds)
+    for n in GOOGLE_LOGINS["antigravity-acp"]:
+        acp_seed(os.path.join(r.root, "acp"), n, email=f"{n}@example.com")
+    return r
+
+
+def google_ids():
+    return [f"{provider}:{n}" for provider, names in GOOGLE_LOGINS.items() for n in names]
+
+
+def atop_stopped(r):
+    atop = os.path.join(os.path.dirname(r.bin), "atop")
+    data = json.loads(run_cmd(atop, r.args(["--json"]), env=r.env).stdout)
+    table = run_cmd(atop, r.args(["--once"]), env=r.env).stdout
+    return {a["id"]: a.get("stopped", "") for a in data["accounts"]}, table
+
+
+def assert_google_stopped(r, victim, model):
+    for provider, (first, second) in GOOGLE_LOGINS.items():
+        orders = [(), ("--prefer", second), ("--top", second), ("--rotate-from", first),
+                  ("--only", f"{provider}:{second}"), ("--only", f"{provider}:{first},{provider}:{second}")]
+        for extra in orders:
+            got = r.ask(provider, model, *extra)
+            assert got.get("login_id") == "" and got["http_status"] in (404, 429), (victim, provider, extra, got)
+            assert "old-" not in json.dumps(got) and "acp_dir" not in got, got
+        got = json.loads(r.cli("route", f"{provider}:{model}", "anthropic:claude", "--json").stdout)
+        assert got["login_id"] == "k" and got["key"] == "sk-claude", (victim, provider, got)
+    health = r.health()
+    stopped, table = atop_stopped(r)
+    for cred_id in google_ids():
+        name = cred_id.split(":")[1]
+        assert "stopped" in health[name], (victim, name, health)
+        assert "stopped" in stopped[cred_id], (victim, cred_id, stopped)
+    assert health["k"] == "ready" and stopped["anthropic:k"] == "", (health, stopped)
+    assert table.count("stopped") >= len(google_ids()), table
+
+
+def test_google_single_rule(bin_path, tmp_dir):
+    body = json.dumps({"error": {"code": "model_not_found", "message": "no such model"}})
+    for daemon in (True, False):
+        for provider, (first, second) in GOOGLE_LOGINS.items():
+            victim = f"{provider}:{first}"
+            for kind in ("402", "404", "disabled"):
+                r = google_router(bin_path, tmp_dir, f"single_{provider}_{kind}", daemon)
+                try:
+                    assert r.ask(provider, "gemini")["login_id"] == first
+                    if kind == "402":
+                        r.cli("cool", victim, "gemini", "10m")
+                        r.cli("json", "cool", victim, "gemini", "402")
+                        r.cli("cool", victim, "10m")
+                    elif kind == "404":
+                        r.cli("json", "cool", victim, "gemini", "404", "--body", body)
+                    else:
+                        r.cli("cool", victim, "gemini", "1h", "--reason", "disabled")
+                    assert_google_stopped(r, victim, "gemini")
+                    if kind == "404":
+                        assert r.ask(provider, "other")["login_id"] == first
+                    else:
+                        got = r.ask(provider, "other")
+                        assert got["login_id"] == "" and got["http_status"] == 429, got
+                    if kind == "disabled":
+                        r.cli("enable", "google")
+                        assert r.ask(provider, "gemini")["login_id"] == first
+                    else:
+                        r.cli("add", "google-gemini-cli", "gk", "sk-gk")
+                        got = r.ask("google-gemini-cli", "gemini")
+                        assert (got["login_id"], got["key"]) == ("gk", "sk-gk"), got
+                        assert r.health()["gk"] == "ready"
+                        r.cli("remove", first)
+                        assert r.ask(provider, "gemini")["login_id"] == second
+                finally:
+                    r.close()
+
+        r = google_router(bin_path, tmp_dir, "single_usage", daemon)
+        try:
+            for provider, (first, second) in GOOGLE_LOGINS.items():
+                r.cli("cool", f"{provider}:{first}", "gemini", "10m")
+                assert r.ask(provider, "gemini")["login_id"] == second
+            assert not any("stopped" in h for h in r.health().values()), r.health()
+            assert not any(atop_stopped(r)[0].values())
+        finally:
+            r.close()
+    print("PASS 402, model_not_found and disabled on any Google provider never move to another Google login; a usage limit does")
+
+
+def test_enable_google_keeps_refused_stopped(bin_path, tmp_dir):
+    for daemon in (True, False):
+        for way_out in ("sign_in", "remove"):
+            r = google_router(bin_path, tmp_dir, f"enable_refused_{way_out}", daemon)
+            try:
+                path = os.path.join(r.state, "auth.json")
+
+                def patch(**fields):
+                    with open(path) as f:
+                        creds = json.load(f)
+                    creds["ag1"].update(fields)
+                    with open(path, "w") as f:
+                        json.dump(creds, f)
+
+                patch(expires=1000)
+                acp_seed(os.path.join(r.root, "acp"), "agy2", signed=False)
+                assert r.health()["agy2"] == "needs sign-in", r.health()
+                r.token["plan"] = {"ref-ag1": 400}
+                got = r.ask("google-antigravity")
+                assert got["ok"] is False and "invalid_grant" in got["error"], got
+                acp_seed(os.path.join(r.root, "acp"), "agy2", email="agy2@example.com")
+                r.cli("cool", "antigravity-acp:agy1", "1h", "--reason", "disabled")
+                p = r.cli("enable", "google", check=False)
+                assert p.returncode != 0, p
+                for part in ("google-antigravity:ag1", "auth-router login google-antigravity ag1", "auth-router remove ag1"):
+                    assert part in p.stderr, p.stderr
+                for provider in GOOGLE:
+                    got = r.ask(provider)
+                    assert not got.get("login_id"), got
+                    assert "old-" not in json.dumps(got) and "acp_dir" not in got, got
+                health = r.health()
+                stopped, table = atop_stopped(r)
+                for cred_id in google_ids():
+                    name = cred_id.split(":")[1]
+                    for text in (health[name], stopped[cred_id]):
+                        assert "stopped" in text or "needs sign-in" in text, (name, text)
+                assert "needs sign-in" in table and "stopped" in table, table
+                atop = os.path.join(os.path.dirname(bin_path), "atop")
+                tv = AtopPty(atop, r.args([]), dict(r.env, TERM="xterm-256color"), 200, 60)
+                assert tv.pump(lambda sc: "stopped" in sc.text() and "needs sign-in" in sc.text(), timeout=20), tv.scr.text()
+                os.write(tv.master, b"q")
+                tv.finish()
+
+                if way_out == "sign_in":
+                    patch(refresh="ref-again", expires=FAR)
+                else:
+                    r.cli("remove", "ag1")
+                got = r.ask("google-antigravity")
+                assert got["login_id"] == "" and got["reason"] == "disabled", got
+                assert r.cli("enable", "google").stdout == "enabled\tantigravity-acp:agy1\n"
+                assert r.ask("antigravity-acp")["login_id"] == "agy1"
+                assert r.ask("google-antigravity")["login_id"] == ("ag1" if way_out == "sign_in" else "ag2")
+                assert set(r.health().values()) == {"ready"}, r.health()
+            finally:
+                r.close()
+    print("PASS enable google refuses while a Google login is refused, naming it and both ways out; status and atop say so")
+
+
+def test_only_unknown_name_is_an_error(bin_path, tmp_dir):
+    creds = {
+        "deepseek": {"provider": "deepseek", "type": "api_key", "key": "sk-main"},
+        "d2": {"provider": "deepseek", "type": "api_key", "key": "sk-d2"},
+        "x1": {"provider": "xai", "type": "api_key", "key": "sk-x1"},
+    }
+    for daemon in (True, False):
+        r = FakeRouter(bin_path, tmp_dir, "only_unknown", daemon, creds=creds)
+        try:
+            for bad in ("d2", "deepsek:d2", "deepseek:d3", "xai:x1", "deepseek:d2,d2", "d2,deepseek:d2", ","):
+                got = r.ask("deepseek", "--only", bad)
+                assert got["ok"] is False and "--only" in got["error"] and "sk-" not in json.dumps(got), (bad, got)
+            for args in (("token", "deepseek", "--only", ""), ("token", "deepseek", "--only"),
+                         ("token", "deepseek", "--only=deepseek:d2"), ("json", "token", "deepseek", "--only"),
+                         ("json", "token", "deepseek", "m", "--only", "d2"),
+                         ("route", "deepseek:m", "--only", "d2"), ("route", "deepseek:m", "--only", "deepsek:d2"),
+                         ("route", "deepseek:m", "--only", ""), ("route", "deepseek:m", "--only=deepseek:d2")):
+                p = r.cli(*args, check=False)
+                assert p.returncode != 0 and "sk-" not in p.stdout + p.stderr, (args, p)
+            assert r.ask("deepseek", "--only", "deepseek:d2")["key"] == "sk-d2"
+            got = json.loads(r.cli("route", "deepseek:m", "--only", "xai:x1", "--json").stdout)
+            assert got["login_id"] == "deepseek", got
+        finally:
+            r.close()
+    print("PASS --only that names no login is an error, never another login")
+
+
 def main():
     bin_path = sys.argv[1]
     closure_size_file = sys.argv[2] if len(sys.argv) > 2 else None
@@ -3348,6 +3530,9 @@ def main():
         test_only_bare_id_never_another(bin_path, tmp)
         test_invalid_grant_sets_login_aside(bin_path, tmp)
         test_google_invalid_grant_stops(bin_path, tmp)
+        test_google_single_rule(bin_path, tmp)
+        test_enable_google_keeps_refused_stopped(bin_path, tmp)
+        test_only_unknown_name_is_an_error(bin_path, tmp)
     print("ALL E2E PASSED")
 
 

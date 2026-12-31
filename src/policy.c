@@ -70,44 +70,25 @@ bool policy_route(const route_req_t *req, policy_res_t *out, char *err, size_t e
     bool acp_signed_seen = false;
 
     size_t pool_len = req->pool ? req->pool->len : 0;
-    const char *disabled_google = NULL;
-    bool blocked = false;
-    const char *refused_google = NULL;
-    bool stopped = false;
-    for (size_t j = 0; j < pool_len; j++) {
-        const cred_t *c = &req->pool->items[j];
-        if (c->refused && c->provider && c->id && auth_google_account(c->provider)) {
-            refused_google = c->id;
-            break;
-        }
-    }
-    for (size_t i = 0; req->holds && i < req->holds->len; i++) {
-        if (req->holds->items[i].until == AUTH_UNTIL_ENABLED) {
-            disabled_google = req->holds->items[i].id;
-            break;
+    google_stop_t stop = {0};
+    for (size_t i = 0; i < req->route_cnt; i++) {
+        const route_cand_t *rc = &req->routes[i];
+        if (auth_google_account(rc->provider)) {
+            auth_google_stop(req->pool, req->holds, req->unavail, rc->model, req->now_ms, &stop);
         }
     }
 
     for (size_t i = 0; i < req->route_cnt; i++) {
         const route_cand_t *rc = &req->routes[i];
         if (excl && strcmp(rc->provider, excl) == 0) continue;
-        if (strcmp(rc->provider, ACP_PROVIDER) == 0) {
-            acp_route = true;
-            if (disabled_google) {
-                blocked = true;
-                continue;
-            }
-        }
-        if (refused_google && auth_google_account(rc->provider)) {
-            stopped = true;
-            continue;
-        }
+        if (strcmp(rc->provider, ACP_PROVIDER) == 0) acp_route = true;
 
         for (size_t j = 0; j < pool_len; j++) {
             const cred_t *c = &req->pool->items[j];
             if (!c->name || !c->provider || !c->id || !c->kind) continue;
             if (strcmp(c->provider, rc->provider) != 0) continue;
             if (!c->ready || c->refused) continue;
+            if (stop.why != GOOGLE_RUNS && auth_google_login(c)) continue;
             if (req->only_id && req->only_id[0]) {
                 size_t pl = strlen(c->provider);
                 if (strncmp(req->only_id, c->provider, pl) == 0 && (req->only_id[pl] == ':' || req->only_id[pl] == '\0') && strcmp(c->id, req->only_id) != 0) continue;
@@ -176,17 +157,16 @@ bool policy_route(const route_req_t *req, policy_res_t *out, char *err, size_t e
         out->retry_ms = has_wait ? min_wait_ms : 0;
         out->retry_s = (has_wait && min_wait_ms > 0) ? ((min_wait_ms + 999) / 1000) : 0;
         out->ready_cnt = 0;
-        out->acp_unsigned = !has_wait && acp_route && !acp_signed_seen;
-        if (blocked && !has_wait) {
-            out->disabled = true;
-            out->http_status = 429;
-            out->retry_ms = AUTH_MAX_COOLDOWN_MS;
-            out->retry_s = AUTH_MAX_COOLDOWN_MS / 1000;
-            out->acp_unsigned = false;
-            snprintf(out->held_id, sizeof(out->held_id), "%s", disabled_google);
-        } else if (stopped && !has_wait) {
-            out->acp_unsigned = false;
-            snprintf(out->refused_id, sizeof(out->refused_id), "%s", refused_google);
+        out->acp_unsigned = !has_wait && acp_route && !acp_signed_seen && stop.why == GOOGLE_RUNS;
+        if (stop.why != GOOGLE_RUNS && !has_wait) {
+            out->stop = stop.why;
+            snprintf(out->held_id, sizeof(out->held_id), "%s", stop.id);
+            if (stop.why == GOOGLE_DISABLED || stop.why == GOOGLE_HELD) {
+                out->disabled = stop.why == GOOGLE_DISABLED;
+                out->http_status = 429;
+                out->retry_ms = stop.why == GOOGLE_DISABLED ? AUTH_MAX_COOLDOWN_MS : stop.until - req->now_ms;
+                out->retry_s = (out->retry_ms + 999) / 1000;
+            }
         }
     }
 
