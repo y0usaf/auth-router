@@ -7,11 +7,13 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 
 
 class Tokens(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        raw = self.rfile.read(int(self.headers["content-length"])).decode()
+        body = json.loads(raw) if raw.startswith("{") else dict(urllib.parse.parse_qsl(raw))
         name = body["refresh_token"].removeprefix("ref-")
         server = self.server
         server.hits.append(name)
@@ -32,19 +34,23 @@ class Tokens(http.server.BaseHTTPRequestHandler):
 
 
 class Daemon:
-    def __init__(self, binary, build, logins, plan):
+    def __init__(self, binary, build, logins, plan, google=()):
         self.dir = tempfile.TemporaryDirectory(dir=build)
         root = self.dir.name
         os.mkdir(f"{root}/state", 0o700)
         with open(f"{root}/state/logins", "w") as f:
             f.write("".join(f"{n}\told-{n}\tref-{n}\t1000\t0\t\n" for n in logins))
+        entries = {n: {"provider": "google-antigravity", "type": "oauth", "access": f"old-{n}", "refresh": f"ref-{n}", "expires": 1000} for n in google}
+        with open(f"{root}/state/auth.json", "w") as f:
+            json.dump(entries, f)
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Tokens)
         self.server.plan, self.server.hits = plan, []
         self.server.gate, self.server.arrived = threading.Event(), threading.Event()
         self.server.gate.set()
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         env = {"HOME": root, "AUTH_ROUTER_STATE_DIR": f"{root}/state",
-               "CREST_AUTH_TOKEN_URL": f"http://127.0.0.1:{self.server.server_port}/t"}
+               "CREST_AUTH_TOKEN_URL": f"http://127.0.0.1:{self.server.server_port}/t",
+               "GOOGLE_OAUTH_TOKEN_URL": f"http://127.0.0.1:{self.server.server_port}/g"}
         self.sock = f"{root}/s"
         self.process = subprocess.Popen([binary, "daemon", "--socket", self.sock, "--no-bg-refresh"],
                                         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -72,8 +78,8 @@ class Daemon:
             return str(reply["http_status"])
         return f"{reply['login_id']}={reply['access']}"
 
-    def ask(self):
-        return self.read(self.send(op="token", provider="anthropic"))
+    def ask(self, provider="anthropic"):
+        return self.read(self.send(op="token", provider=provider))
 
     def close(self):
         self.process.terminate()
@@ -83,17 +89,21 @@ class Daemon:
         self.dir.cleanup()
 
 
-def lean(build, logins, events):
+def lean(build, logins, events, google=()):
     lines = [["reset"]] + [["cred", n, "anthropic", f"anthropic:{n}", "login", "1", "0"] for n in logins]
+    lines += [["cred", n, "google-antigravity", f"google-antigravity:{n}", "oauth", "1", "0"] for n in google]
     ask = ["ev", "1000000", "full", "ask", "-", "", "", "", "", ""]
     for e in events:
         if e == "ask":
             lines += [["route", "0", "anthropic", ""], ask]
+        elif e == "google":
+            lines += [["route", "0", "google-antigravity", ""], ask]
         elif e == "disable":
             lines += [["ev", "1000000", "restricted", "disable", "anthropic:a", "", "3600000"]]
         else:
             name, result = e
-            lines += [["ev", "1000000", "daemon", "renewed", f"anthropic:{name}", "0", result, "-"]]
+            full = f"google-antigravity:{name}" if name in google else f"anthropic:{name}"
+            lines += [["ev", "1000000", "daemon", "renewed", full, "0", result, "-"]]
     text = "".join("\t".join(x) + "\n" for x in lines)
     out = subprocess.run([f"{build}/policy-lean"], input=text, capture_output=True, text=True, check=True).stdout
     seen = []
@@ -102,7 +112,7 @@ def lean(build, logins, events):
         if f[0] == "reply":
             seen.append(f"reply {f[4]}" if f[3] == "1" else f"reply {f[2]}")
         elif f[0] in ("renew", "signInAgain", "renewFailed"):
-            seen.append(f"{f[0]} {f[1] if f[0] != 'renewFailed' else f[2]}".replace("anthropic:", ""))
+            seen.append(f"{f[0]} {f[1] if f[0] != 'renewFailed' else f[2]}".replace("google-antigravity:", "").replace("anthropic:", ""))
         assert f[0] != "bad", out
     return seen
 
@@ -162,6 +172,14 @@ def main():
     got = [d.read(waiter), d.ask()]
     row("disabled while renewal in flight", got, lean(build, ["a"], ["ask", "disable", ("a", "ok")]),
         ["a=new-a", "429"], ["renew a", "reply 429"])
+    d.close()
+
+    d = Daemon(binary, build, [], {"g1": 400, "g2": 200}, google=["g1", "g2"])
+    got = [d.ask("google-antigravity"), d.ask("google-antigravity"), d.server.hits]
+    row("refused Google login, plain request", got,
+        lean(build, [], ["google", ("g1", "refused"), "google"], google=["g1", "g2"]),
+        ["error", "error", ["g1", "g1"]],
+        ["renew g1", "signInAgain g1", "reply 429", "reply 429"])
     d.close()
 
     print("\n".join(rows))

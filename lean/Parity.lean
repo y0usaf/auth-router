@@ -43,6 +43,13 @@ def output : Output → String
   | .signInAgain id => s!"signInAgain\t{id}"
   | .denied => "denied"
 
+def holdRow (h : Hold) : String :=
+  let kind := match h.kind with
+    | .disabled => "disabled"
+    | .reset => "reset"
+    | .cool => "cool"
+  s!"{h.id}\t{h.model}\t{h.ends}\t{kind}"
+
 structure Run where
   state : State := {}
   routes : List Route := []
@@ -86,6 +93,7 @@ def apply (r : Run) : List String → Run × List String
     ({ r with state := { r.state with pool := r.state.pool ++ [cred name provider id k signed staleAt] } }, [])
   | ["hold", id, model, ends, k] =>
     ({ r with state := { r.state with holds := r.state.holds ++ [⟨id, model, int ends, holdKind k⟩] } }, [])
+  | ["holds"] => (r, r.state.holds.map holdRow ++ ["."])
   | ["miss", id, model] =>
     ({ r with state := { r.state with missing := r.state.missing ++ [⟨id, model⟩] } }, [])
   | ["route", rank, provider, model] =>

@@ -70,12 +70,11 @@ def holdOf (id model : String) (ends : Int) (kind : HoldKind) : Hold :=
 
 def alive (now : Int) (h : Hold) : Bool := h.lasting || decide (h.ends > now)
 
-def sameSlot (a b : Hold) : Bool := a.id == b.id && a.model == b.model
+def sameSlot (a b : Hold) : Bool :=
+  a.id == b.id && a.model == b.model && (a.kind == .disabled) == (b.kind == .disabled)
 
 def outranks (new old : Hold) : Bool :=
-  sameSlot old new &&
-    ((new.kind != .disabled && old.kind == .disabled) ||
-     (new.kind != .reset && (new.kind != .disabled || old.kind == .disabled) && decide (old.ends > new.ends)))
+  sameSlot old new && new.kind != .reset && decide (old.ends > new.ends)
 
 def record (holds : List Hold) (now : Int) (new : Hold) : List Hold :=
   let live := holds.filter (alive now)
@@ -157,6 +156,8 @@ def settleAll (now : Int) (fresh : Option String) : State → List Ask → State
 def holding (s : State) (now : Int) (h : Hold) : State :=
   { s with holds := record s.holds now h }
 
+def orgKind (id : String) : HoldKind := if googleId id then .disabled else .cool
+
 def run1 (s : State) (who : Caller) (now : Int) : Cmd → State × List Output
   | .ask tag req at_ => settle (lookAt who at_ now) now none s { tag, req }
   | .limit id model status reset cooldown =>
@@ -169,7 +170,7 @@ def run1 (s : State) (who : Caller) (now : Int) : Cmd → State × List Output
     else (s, [])
   | .orgRefused id cooldown =>
     if inRange cooldown then
-      (holding s now (holdOf (resolve s.pool id) "" (now + cooldown) .cool), [])
+      (holding s now (holdOf (resolve s.pool id) "" (now + cooldown) (orgKind (resolve s.pool id))), [])
     else (s, [])
   | .noModel id model =>
     if model == "" then (s, [])
@@ -198,9 +199,12 @@ def closed (s : State) (id : String) : State :=
 def restale (id : String) (staleAt : Option Int) (pool : List Cred) : List Cred :=
   pool.map fun c => if c.id == id then { c with staleAt } else c
 
+def shutIfGoogle (s : State) (now : Int) (id : String) (result : Renewal) : State :=
+  if result == .refused && googleId id then holding s now (holdOf id "" now .disabled) else s
+
 def finish (s : State) (now : Int) (id : String) (gen : Nat) (result : Renewal) : State × List Output :=
   let waiting := waitingOn s id
-  let t := closed s id
+  let t := shutIfGoogle (closed s id) now id result
   if current s id gen then
     match result with
     | .renewed staleAt => settleAll now (some id) { t with pool := restale id staleAt t.pool } waiting

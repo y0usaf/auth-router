@@ -52,6 +52,39 @@ def lean_cred(name, provider, kind):
     return [name, provider, cid(provider, name), {"api_key": "apiKey"}.get(kind, kind), "1", "-"]
 
 
+def google(cid_):
+    return cid_ == ACP or cid_.startswith(ACP + ":")
+
+
+def same_holds(path, lean_rows, t0, args, stats):
+    def table(rows):
+        return {(i, m, k == "disabled"): (int(e), k) for i, m, e, k in rows if int(e) > t0 + 30000}
+
+    try:
+        with open(path) as f:
+            c = table(x.split("\t") for x in f.read().split("\n") if x)
+    except FileNotFoundError:
+        c = {}
+    lean = table(lean_rows)
+    near = lambda a, b: a[1] == b[1] and abs(a[0] - b[0]) <= 25000
+    differing = [k for k in c.keys() | lean.keys() if not (k in c and k in lean and near(c[k], lean[k]))]
+    if not differing:
+        return
+    for i, m, disabled in differing:
+        key = (i, m, disabled)
+        refused_org = google(i) and m == "" and (i, "", True) in lean and lean[i, "", True][0] == 253402300799000 and "403" in args
+        beside = (i, m, not disabled) in lean and (key not in c or (key in lean and (lean[key][1] == "reset" or lean[key][0] >= c[key][0])))
+        if refused_org:
+            stats["google_org_refusal_disables"] += 1
+        elif beside:
+            stats["second_hold_kept_beside_disabled"] += 1
+        else:
+            stats["unexplained"] += 1
+            print("holds differ after", args, key, "C", c.get(key), "Lean", lean.get(key))
+    with open(path, "w") as f:
+        f.write("".join("\t".join(x) + "\n" for x in lean_rows))
+
+
 def sequence(binary, build, rng, steps, stats):
     with tempfile.TemporaryDirectory(dir=build) as root:
         env = seed(root)
@@ -68,8 +101,24 @@ def sequence(binary, build, rng, steps, stats):
         def c(*args):
             return subprocess.run([binary, "--direct", *args], env=env, capture_output=True, text=True, timeout=10)
 
+        proc = subprocess.Popen([f"{build}/policy-lean"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+        def tell(rows):
+            proc.stdin.write("".join("\t".join(x) + "\n" for x in rows))
+            proc.stdin.flush()
+            out = []
+            while True:
+                line = proc.stdout.readline().rstrip("\n")
+                assert line and line != "bad", (rows, line)
+                if line == ".":
+                    return out
+                out.append(line.split("\t"))
+
         def event(*args):
             lean.append(["ev", str(t0), "full", *args])
+
+        proc.stdin.write("".join("\t".join(x) + "\n" for x in lean))
+        lean, replies = [], []
 
         for _ in range(steps):
             ids = [cid(p, n) for n, p in known.items()] + list(known) + [f"{ACP}:agy1", f"{ACP}:agy2"]
@@ -99,6 +148,8 @@ def sequence(binary, build, rng, steps, stats):
                 assert unsigned or p.stdout.startswith("{"), (args, p.returncode, p.stdout, p.stderr)
                 reply = {"reason": "not_signed_in"} if unsigned else json.loads(p.stdout)
                 asks.append((args, only, known.copy(), reply))
+                replies += [x[2:] for x in tell(lean) if x[0] == "reply"]
+                lean = []
                 log.append(args)
                 continue
             target = rng.choice(ids)
@@ -159,12 +210,14 @@ def sequence(binary, build, rng, steps, stats):
                 continue
             assert p.returncode == 0 or args == ["remove", "nobody"], (args, p.stdout, p.stderr)
             log.append(args)
+            tell(lean)
+            lean = []
+            same_holds(os.path.join(env["AUTH_ROUTER_STATE_DIR"], "limits"), tell([["holds"]]), t0, args, stats)
 
         assert time.monotonic() - started < 25, "sequence too slow for the half-minute time grid"
-        text = "".join("\t".join(x) + "\n" for x in lean)
-        p = subprocess.run([f"{build}/policy-lean"], input=text, capture_output=True, text=True, check=True)
-        replies = [x.split("\t")[2:] for x in p.stdout.split("\n") if x.startswith("reply\t")]
-        assert len(replies) == len(asks) and "bad" not in p.stdout, (len(replies), len(asks))
+        proc.stdin.close()
+        assert proc.wait() == 0
+        assert len(replies) == len(asks), (len(replies), len(asks))
         for (args, only, names, c_), row in zip(asks, replies):
             compare(args, only, names, c_, row, log, stats)
 

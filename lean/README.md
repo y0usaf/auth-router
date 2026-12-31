@@ -6,9 +6,11 @@ The decision in `src/policy.c`, plus the parts of `src/daemon.c` and `src/store.
 - `AuthRouter/Machine.lean`: holds, sign-ins, order, token renewal.
 - `AuthRouter/Proofs.lean`: what is proved about both.
 
-Against the C code it differs on purpose in three places:
+Against the C code it differs on purpose:
 
-- A login whose renewal answers `invalid_grant` is set aside until the next sign-in and the request moves to the next ready login.
+- A login whose renewal answers `invalid_grant` is set aside until the next sign-in and the request moves to the next ready login. Google logins are the exception: `antigravity-acp`, `google-antigravity` and `google-gemini-cli` are all held as disabled until `enable google`, so a refused Google login never leads to another one. An organisation refusal (403) of a Google login does the same.
+- A disabled hold on any of those three providers shuts all of them.
+- A login and model can carry both a usage-limit hold and a disabled hold, so a 429 reported while it is disabled is kept and the longer one wins.
 - A request that waited for a renewal is decided again, so a hold placed meanwhile applies.
 - `--only` with a bare id such as `deepseek` limits that provider to that login.
 

@@ -4,7 +4,9 @@ def acp : String := "antigravity-acp"
 def untilEnabled : Int := 253402300799000
 def maxCooldownMs : Int := 86400000
 
-def googleId (id : String) : Bool := id == acp || id.startsWith (acp ++ ":")
+def googleProviders : List String := [acp, "google-antigravity", "google-gemini-cli"]
+def google (provider : String) : Bool := googleProviders.contains provider
+def googleId (id : String) : Bool := googleProviders.any fun p => id == p || id.startsWith (p ++ ":")
 
 inductive Kind | login | oauth | apiKey | acp
   deriving DecidableEq, Repr, Inhabited
@@ -100,7 +102,7 @@ def admits (only : String) (c : Cred) : Bool :=
 def excluded (req : Req) (r : Route) : Bool :=
   req.exclude != "" && r.provider == req.exclude
 
-def shut (w : World) (r : Route) : Bool := r.provider == acp && (googleOff w).isSome
+def shut (w : World) (r : Route) : Bool := google r.provider && (googleOff w).isSome
 
 def routeCands (w : World) (req : Req) (r : Route) : List Cand :=
   (w.pool.zipIdx.filter fun x => x.1.provider == r.provider && usable w x.1 && admits req.only x.1).map
@@ -148,10 +150,12 @@ inductive Answer
   deriving Repr, DecidableEq, Inhabited
 
 def refusal (w : World) (req : Req) : Answer :=
-  if (openRoutes req).any (·.provider == acp) then
+  if (openRoutes req).any (google ·.provider) then
     match googleOff w with
     | some held => .disabled held maxCooldownMs 0
-    | none => if (cands w req).any (·.cred.kind == .acp) then .nothing else .notSignedIn
+    | none =>
+      if (openRoutes req).any (·.provider == acp) && !(cands w req).any (·.cred.kind == .acp) then .notSignedIn
+      else .nothing
   else .nothing
 
 def choose (w : World) (now : Int) (req : Req) : Answer :=
