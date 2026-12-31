@@ -3620,6 +3620,32 @@ def test_only_cannot_pass_a_stopped_google_login(bin_path, tmp_dir):
     print("PASS --only never passes a signed-out or refused Google login; the answer names the login to sign in")
 
 
+def test_google_moves_only_at_a_usage_limit(bin_path, tmp_dir):
+    chain = ("route", "google-antigravity:x", "google-gemini-cli:x", "--exclude-provider", "google-antigravity")
+    refused = {"v": 1, "ok": True, "http_status": 404, "retry_ms": 0, "retry_s": 0, "primary_retry_ms": 0, "is_fallback": False,
+               "route_rank": -1, "ready_cnt": 0, "provider": "", "model": "", "login_id": "", "error": "no login can serve the call",
+               "retry": 0, "status": 404}
+    for daemon in (True, False):
+        r = google_router(bin_path, tmp_dir, "usage_limit_only", daemon)
+        try:
+            for spent in ((), ("ag1",), ("ag1", "ag2")):
+                for n in spent[-1:]:
+                    r.cli("cool", f"google-antigravity:{n}", "10m")
+                asked = [r.ask("google-antigravity", "--rotate-from", n).get("login_id") for n in ("ag1", "google-antigravity:ag1")]
+                assert asked == [("ag1", "ag2", "")[len(spent)]] * 2, (daemon, spent, asked)
+                p = r.cli(*chain, "--json", check=False)
+                got = json.loads(p.stdout)
+                if len(spent) == 2:
+                    assert got["login_id"] == "gc1", (daemon, got)
+                    continue
+                assert (p.returncode, got) == (1, refused), (daemon, spent, p)
+                p = r.cli(*chain, check=False)
+                assert (p.returncode, p.stdout, p.stderr) == (1, "", "auth-router: no ready route (http 404, retry_s=0)\n"), (daemon, spent, p)
+        finally:
+            r.close()
+    print("PASS --rotate-from and --exclude-provider never move to another Google login; a usage limit does")
+
+
 def main():
     bin_path = sys.argv[1]
     closure_size_file = sys.argv[2] if len(sys.argv) > 2 else None
@@ -3663,6 +3689,7 @@ def main():
         test_enable_google_keeps_refused_stopped(bin_path, tmp)
         test_only_unknown_name_is_an_error(bin_path, tmp)
         test_only_cannot_pass_a_stopped_google_login(bin_path, tmp)
+        test_google_moves_only_at_a_usage_limit(bin_path, tmp)
     print("ALL E2E PASSED")
 
 

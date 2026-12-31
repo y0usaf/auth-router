@@ -4,10 +4,11 @@
 #include <stdio.h>
 #include <string.h>
 
-static int bucket_rank(const route_req_t *req, const char *name) {
+static int bucket_rank(const route_req_t *req, const cred_t *c) {
+    const char *name = c->name;
     int pref = (req->prefer_id && req->prefer_id[0] && strcmp(name, req->prefer_id) == 0) ? 0 : 1;
     int top = (req->top_id && req->top_id[0] && strcmp(name, req->top_id) == 0) ? 0 : 1;
-    int rot = (req->rotate_from_id && req->rotate_from_id[0] && strcmp(name, req->rotate_from_id) == 0) ? 1 : 0;
+    int rot = (req->rotate_from_id && req->rotate_from_id[0] && strcmp(name, req->rotate_from_id) == 0 && !auth_google_login(c)) ? 1 : 0;
     return (pref << 2) | (top << 1) | rot;
 }
 
@@ -26,6 +27,34 @@ static int64_t effective_hold_until(const hold_list_t *holds, const char *id, co
 
 static bool is_model_unavail(const unavail_list_t *unavail, const char *id, const char *model) {
     return unavail && model && model[0] && auth_unavailable(id, model, unavail);
+}
+
+static bool before(const route_req_t *req, const route_cand_t *r, size_t i, const route_cand_t *s, size_t j) {
+    if (r->rank != s->rank) return r->rank < s->rank;
+    int a = bucket_rank(req, &req->pool->items[i]), b = bucket_rank(req, &req->pool->items[j]);
+    return a != b ? a < b : i < j;
+}
+
+static bool listed(const route_req_t *req, const route_cand_t *rc, const cred_t *c) {
+    if (!c->name || !c->provider || !c->id || !c->kind) return false;
+    if (strcmp(c->provider, rc->provider) != 0 || !c->ready || c->refused) return false;
+    size_t pl = strlen(c->provider);
+    return !req->only_id || strncmp(req->only_id, c->provider, pl) != 0 || (req->only_id[pl] != ':' && req->only_id[pl] != '\0') || strcmp(c->id, req->only_id) == 0;
+}
+
+static bool google_in_turn(const route_req_t *req, size_t at) {
+    const cred_t *pool = req->pool->items;
+    const route_cand_t *own = NULL;
+    for (const route_cand_t *r = req->routes; r < req->routes + req->route_cnt; r++) {
+        if (listed(req, r, &pool[at]) && (!own || r->rank < own->rank)) own = r;
+    }
+    for (const route_cand_t *r = req->routes; own && auth_google_login(&pool[at]) && r < req->routes + req->route_cnt; r++) {
+        for (size_t j = 0; j < req->pool->len; j++) {
+            if (j != at && listed(req, r, &pool[j]) && auth_google_login(&pool[j]) && before(req, r, j, own, at) &&
+                effective_hold_until(req->holds, pool[j].id, r->model, req->now_ms) <= req->now_ms) return false;
+        }
+    }
+    return true;
 }
 
 bool policy_route(const route_req_t *req, policy_res_t *out, char *err, size_t err_n) {
@@ -55,8 +84,6 @@ bool policy_route(const route_req_t *req, policy_res_t *out, char *err, size_t e
     }
 
     bool has_best = false;
-    int64_t best_rank = 0;
-    int best_bucket = 0;
     size_t best_pos = 0;
     const route_cand_t *best_route = NULL;
     const cred_t *best_cred = NULL;
@@ -76,28 +103,25 @@ bool policy_route(const route_req_t *req, policy_res_t *out, char *err, size_t e
         if (auth_google_account(rc->provider)) {
             auth_google_stop(req->pool, req->holds, req->unavail, rc->model, req->now_ms, &stop);
         }
+        if (strcmp(rc->provider, ACP_PROVIDER) == 0 && (!excl || strcmp(rc->provider, excl) != 0)) acp_route = true;
     }
 
-    for (size_t i = 0; i < req->route_cnt; i++) {
-        const route_cand_t *rc = &req->routes[i];
-        if (excl && strcmp(rc->provider, excl) == 0) continue;
-        if (strcmp(rc->provider, ACP_PROVIDER) == 0) acp_route = true;
+    for (size_t j = 0; j < pool_len; j++) {
+        const cred_t *c = &req->pool->items[j];
+        bool in_turn = google_in_turn(req, j);
 
-        for (size_t j = 0; j < pool_len; j++) {
-            const cred_t *c = &req->pool->items[j];
-            if (!c->name || !c->provider || !c->id || !c->kind) continue;
-            if (strcmp(c->provider, rc->provider) != 0) continue;
-            if (!c->ready || c->refused) continue;
+        for (size_t i = 0; i < req->route_cnt; i++) {
+            const route_cand_t *rc = &req->routes[i];
+            if (excl && strcmp(rc->provider, excl) == 0) continue;
+            if (!listed(req, rc, c)) continue;
             if (stop.why != GOOGLE_RUNS && auth_google_login(c)) continue;
-            if (req->only_id && req->only_id[0]) {
-                size_t pl = strlen(c->provider);
-                if (strncmp(req->only_id, c->provider, pl) == 0 && (req->only_id[pl] == ':' || req->only_id[pl] == '\0') && strcmp(c->id, req->only_id) != 0) continue;
-            }
             if (strcmp(c->kind, "acp") == 0) acp_signed_seen = true;
 
             bool unavail = is_model_unavail(req->unavail, c->id, rc->model);
             int64_t hold_until = effective_hold_until(req->holds, c->id, rc->model, req->now_ms);
             bool held = (hold_until > req->now_ms);
+            if (!unavail && !held) ready_cnt++;
+            if (!in_turn) continue;
 
             if (held && !unavail) {
                 int64_t wait_ms = hold_until - req->now_ms;
@@ -112,22 +136,8 @@ bool policy_route(const route_req_t *req, policy_res_t *out, char *err, size_t e
             }
 
             if (!unavail && !held) {
-                ready_cnt++;
-                int b = bucket_rank(req, c->name);
-                bool better = false;
-                if (!has_best) {
-                    better = true;
-                } else if (rc->rank != best_rank) {
-                    better = rc->rank < best_rank;
-                } else if (b != best_bucket) {
-                    better = b < best_bucket;
-                } else if (j < best_pos) {
-                    better = true;
-                }
-                if (better) {
+                if (!has_best || before(req, rc, j, best_route, best_pos)) {
                     has_best = true;
-                    best_rank = rc->rank;
-                    best_bucket = b;
                     best_pos = j;
                     best_route = rc;
                     best_cred = c;
