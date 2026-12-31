@@ -1,4 +1,4 @@
-import Daemon.Handle
+import Daemon.Quota
 import Files.Listen
 import Files.Wait
 
@@ -10,6 +10,7 @@ structure Client where
   serial : Nat
   restricted : Bool
   waiting : Bool := false
+  quota : Bool := false
   eof : Bool := false
 deriving Inhabited
 
@@ -37,15 +38,14 @@ structure Server where
   nextSerial : Nat := 1
   started : Nat
   refreshes : Bool
+  collecting : Option (Running × UInt32) := none
+  readings : Fields := []
 
 def maxClients : Nat := 64
 def maxInput : Nat := 256 * 1024
 def maxOutput : Nat := 1024 * 1024
 def lockPatienceMs : Nat := 360000
 def lockRetryMs : Nat := 20
-
-def complain (what : String) : IO Unit := do
-  (← IO.getStderr).putStrLn s!"auth-router: {what}"
 
 def queueReply (c : Peer) (fields : List (String × Json)) : Peer :=
   let line := ((Json.obj fields).text true ++ "\n").toUTF8
@@ -142,6 +142,24 @@ def Server.landed (sv : Server) (a : Airborne) : IO Server := do
   let step_ ← try arrive sv.dir a.flight catch e => pure (.done { result := .failed, why := toString e })
   sv.carryOn a.id a.gen a.flight.lock step_
 
+def Server.collect (sv : Server) : IO Server := do
+  if sv.collecting.isSome then return sv
+  let running ← spawnSelf #["--state-dir", sv.dir, "__quota"] ((Json.obj sv.readings).text true).toUTF8
+  return { sv with collecting := some running }
+
+def Server.collected (sv : Server) (job : Running × UInt32) : IO Server := do
+  let out ← collectOutput job
+  let result := (Json.readBytes out).getD .null
+  let fields := match result with
+    | .obj fields => fields
+    | _ => failure "quota worker failed"
+  let now ← IO.monoMsNow
+  let conns := sv.conns.map fun c =>
+    if c.kept.quota then
+      queueReply { c with lastActive := now, kept := { c.kept with waiting := false, quota := false } } fields
+    else c
+  return { sv with conns, collecting := none, readings := absorb sv.readings result }
+
 def Server.serveLine (sv : Server) (idx : Nat) (line : ByteArray) (nowMs : Nat) : IO Server := do
   let c := sv.conns[idx]!
   let answer (sv : Server) (fields : List (String × Json)) : Server :=
@@ -155,6 +173,9 @@ def Server.serveLine (sv : Server) (idx : Nat) (line : ByteArray) (nowMs : Nat) 
     let sv := { sv with mem }
     match next with
     | .reply fields => pure (answer sv fields)
+    | .quota =>
+      let sv ← sv.collect
+      pure { sv with conns := sv.conns.set! idx { c with kept := { c.kept with waiting := true, quota := true } } }
     | .ask ask at_ =>
       let tag := c.kept.serial
       let sv := { sv with conns := sv.conns.set! idx { c with kept := { c.kept with waiting := true } } }
@@ -248,6 +269,7 @@ def Server.loop (wire : Wire) (sigfd full : UInt32) (restricted : Option UInt32)
       let mut want : List (UInt32 × Nat) := (sigfd, 1) :: listeners.map (·.1, 1)
       for a in sv.airborne do
         want := (a.pidfd, 1) :: want
+      if let some job := sv.collecting then want := (job.2, 1) :: want
       let mut wait : Option Nat := none
       let sooner (a : Option Nat) (b : Nat) : Option Nat := some (min b (a.getD b))
       if !sv.queued.isEmpty then wait := sooner wait lockRetryMs
@@ -264,6 +286,8 @@ def Server.loop (wire : Wire) (sigfd full : UInt32) (restricted : Option UInt32)
       if readyMap.contains sigfd then break
       for a in (← server.get).airborne do
         if readyMap.contains a.pidfd then server.set (← (← server.get).landed a)
+      if let some job := (← server.get).collecting then
+        if readyMap.contains job.2 then server.set (← (← server.get).collected job)
       server.set (← (← server.get).launch)
       if (← server.get).refreshes && now ≥ lastCheck + checkMs then
         lastCheck := now

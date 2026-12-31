@@ -360,8 +360,14 @@ def main():
         passes(f"{provider}: rotate_from does not switch, a disabled hold stops all of it", w)
 
     w = world(acp=[("g1", False), ("g2", True)])
-    check("signed out", [w.lean("antigravity-acp"), w.lean("antigravity-acp", only="antigravity-acp:g2")], ["404", "g2="])
-    passes("a signed-out Google login is not passed over unless the other is named", w)
+    check("signed out", [w.lean("antigravity-acp"), w.lean("antigravity-acp", only="antigravity-acp:g2")], ["404", "404"])
+    passes("a signed-out Google login stops Google, also when the other is named", w)
+
+    w = world(acp=[("g1", False), ("g2", True)])
+    with open(f"{w.root}/.local/share/omp/antigravity-acp/g1/crest-login.json", "w") as f:
+        f.write('{"version": 2}')
+    check("never signed in", w.lean("antigravity-acp"), "g2=")
+    passes("a Google login that never signed in is skipped", w)
 
     w = world(keys=[("deepseek", "deepseek"), ("d2", "deepseek"), ("a1", "anthropic")])
     for only in ("d2", "deepseek:d3", "anthropic:a1", "deepseek:d2,deepseek:typo", "typo,deepseek:d2", ","):

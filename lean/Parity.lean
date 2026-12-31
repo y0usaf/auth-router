@@ -34,6 +34,7 @@ def show_ : Answer → String
   | .wait r p => row 429 none false p r 0 false ""
   | .disabled h r p => row 429 none false p r 0 false h
   | .notSignedIn => row 404 none false 0 0 0 true ""
+  | .signIn _ => row 401 none false 0 0 0 false ""
   | .nothing => row 404 none false 0 0 0 false ""
   | .unknownOnly _ => row 400 none false 0 0 0 false ""
 
@@ -58,7 +59,8 @@ structure Run where
   tag : Nat := 0
 
 def cred (name provider id k signed staleAt : String) : Cred :=
-  { name, provider, id, kind := kind k, signed := signed == "1", staleAt := optInt staleAt }
+  { name, provider, id, kind := kind k, staleAt := optInt staleAt,
+    sign := if signed == "1" then .on else if signed == "x" then .out else .never }
 
 def request (routes : List Route) (exclude prefer top rotateFrom only : String) : Req :=
   { routes, exclude, prefer, top, rotateFrom, only }

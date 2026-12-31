@@ -226,7 +226,7 @@ def finish (s : State) (now : Int) (id : String) (gen : Nat) (result : Renewal) 
 def renewEarly (s : State) (id : String) : State × List Output :=
   match s.pool.find? (·.id == id) with
   | some c =>
-    if s.renewing.any (·.1 == id) || s.refused.contains id || (googleId id && (googleOff s.toWorld).isSome) then (s, [])
+    if s.renewing.any (·.1 == id) || s.refused.contains id || (googleId id && googleStopped s.toWorld) then (s, [])
     else ({ s with renewing := (id, c.gen) :: s.renewing }, [.renew id c.gen])
   | none => (s, [])
 

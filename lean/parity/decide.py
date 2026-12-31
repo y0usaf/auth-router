@@ -21,7 +21,7 @@ def make(rng):
         provider = name if name in PROVIDERS else rng.choice(providers)
         cid = provider if provider == name else f"{provider}:{name}"
         kind = "acp" if provider == "antigravity-acp" else rng.choice(["login", "oauth", "apiKey"])
-        signed = "1" if rng.random() < 0.85 else "0"
+        signed = "1" if rng.random() < 0.85 else rng.choice("00x")
         pool.append(["cred", name, provider, cid, kind, signed, "-"])
     ids = [c[3] for c in pool] + ["antigravity-acp:agy1", "deepseek"]
     holds = []
@@ -51,6 +51,29 @@ def text(case):
     return "".join("\t".join(x) + "\n" for x in [["reset"], *pool, *holds, *miss, *routes, ask])
 
 
+def as_c(case):
+    pool, holds, miss, routes, ask = case
+    return [c[:5] + ["0" if c[5] == "x" else c[5]] + c[6:] for c in pool], holds, miss, routes, ask
+
+
+def stopped(case):
+    return any(c[2] in GOOGLE and c[5] == "x" for c in case[0])
+
+
+def without_google(case):
+    pool, holds, miss, routes, ask = as_c(case)
+    return [c for c in pool if c[2] not in GOOGLE], holds, miss, routes, ask
+
+
+def expect_stopped(case, rest):
+    ask, f = case[4], rest.split("\t")
+    asked = any(r[2] in GOOGLE and r[2] != ask[2] for r in case[3])
+    if f[1] != "1" and f[0] == "404" and asked and f[12] != "1":
+        return "\t".join(["401", "0", "", "", "", "-1", "0", "0", "0", "0", "0", "0", "0", ""])
+    f[11] = "0" if f[1] == "1" or f[0] != "404" else f[11]
+    return "\t".join(f)
+
+
 def run(binary, cases):
     p = subprocess.run([binary], input="".join(map(text, cases)), capture_output=True, text=True, check=True)
     out = p.stdout.split("\n")[:-1]
@@ -76,8 +99,8 @@ def turns(case):
     def blocked(c):
         if c[2] not in GOOGLE:
             return False
-        mine = min((k for k, x, _ in listed if x[3] == c[3]), default=None)
-        return mine is not None and any(d[2] in GOOGLE and d[3] != c[3] and k < mine and not limited(d, m)
+        mine = min((k for k, x, _ in listed if x[3] == c[3] and x[5] == "1"), default=None)
+        return mine is not None and any(d[2] in GOOGLE and d[5] == "1" and d[3] != c[3] and k < mine and not limited(d, m)
                                         for k, d, m in listed)
 
     ask = [*ask[:5], rot, only]
@@ -98,23 +121,27 @@ def main():
     build, count, seed = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
     rng = random.Random(seed)
     cases = [make(rng) for _ in range(count)]
-    c = run(f"{build}/policy-c", cases)
+    c = run(f"{build}/policy-c", [as_c(case) for case in cases])
     lean = run(f"{build}/policy-lean", cases)
-    changed = [turns(case) for case in cases]
+    changed = [turns(as_c(case)) for case in cases]
+    rest = run(f"{build}/policy-c", [turns(without_google(case))[0] for case in cases])
     every = run(f"{build}/policy-c", [a for a, _, _ in changed])
     in_turn = run(f"{build}/policy-c", [b for _, b, _ in changed])
     kinds, differences = collections.Counter(), collections.Counter()
     unexplained = []
-    for case, a, b, x, y, (_, _, unsigned) in zip(cases, c, lean, every, in_turn, changed):
+    for case, a, b, x, y, (_, _, unsigned), other in zip(cases, c, lean, every, in_turn, changed, rest):
         f = b.split("\t")
         only = case[4][6]
         unknown = unmatched(only, {p[3]: p[2] for p in case[0]}, {r[2] for r in case[3]})
-        kinds["unknown_only" if f[0] == "400" else "give" if f[1] == "1" else "disabled" if f[12] == "1"
+        kinds["needs_sign_in" if f[0] == "401" else "unknown_only" if f[0] == "400" else "give" if f[1] == "1" else "disabled" if f[12] == "1"
               else "unsigned" if f[11] == "1" else f[0]] += 1
-        if unknown != (f[0] == "400") or (not unknown and b != expect(x, y, unsigned)):
+        wanted = expect_stopped(case, other) if stopped(case) else expect(x, y, unsigned)
+        if unknown != (f[0] == "400") or (not unknown and b != wanted):
             unexplained.append((case, a, b))
         elif a != b:
-            differences["unmatched_only" if unknown else "google_turn" if a != x or x != y else "other"] += 1
+            differences["unmatched_only" if unknown else "signed_out_stops" if stopped(case)
+                        else "google_turn" if a != x or x != y else "never_signed_in" if any(p[5] == "0" for p in case[0])
+                        else "other"] += 1
     for case, a, b in unexplained[:5]:
         print(text(case), "C   ", a, "\nLean", b)
     print(f"seed={seed} cases={count} identical={sum(1 for a, b in zip(c, lean) if a == b)} "

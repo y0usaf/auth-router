@@ -11,15 +11,30 @@ def googleId (id : String) : Bool := googleProviders.any fun p => id == p || id.
 inductive Kind | login | oauth | apiKey | acp
   deriving DecidableEq, Repr, Inhabited
 
+inductive SignIn | on | out | never
+  deriving DecidableEq, Repr, Inhabited
+
 structure Cred where
   name : String
   provider : String
   id : String
   kind : Kind
-  signed : Bool := true
+  sign : SignIn := .on
   gen : Nat := 0
   staleAt : Option Int := none
   deriving DecidableEq, Repr, Inhabited
+
+def Cred.signed (c : Cred) : Bool := c.sign == .on
+
+inductive Marker | unreadable | unconfirmed | confirmed
+  deriving DecidableEq, Repr
+
+def signOf : Marker → Bool → SignIn
+  | .confirmed, true => .on
+  | .unconfirmed, _ => .never
+  | _, _ => .out
+
+def signedOut (c : Cred) : Bool := google c.provider && c.sign == .out
 
 inductive HoldKind | cool | reset | disabled
   deriving DecidableEq, Repr, Inhabited
@@ -75,6 +90,10 @@ inductive Login
 
 def googleOff (w : World) : Option String := (w.holds.find? Hold.lasting).map (·.id)
 
+def needsSignIn (w : World) : Option String := (w.pool.find? signedOut).map (·.id)
+
+def googleStopped (w : World) : Bool := (googleOff w).isSome || (needsSignIn w).isSome
+
 def applies (id model : String) (h : Hold) : Bool :=
   h.id == id && (h.model == "" || h.model == model)
 
@@ -99,7 +118,7 @@ def admits (w : World) (only : String) (c : Cred) : Bool :=
 def excluded (req : Req) (r : Route) : Bool :=
   req.exclude != "" && r.provider == req.exclude
 
-def shut (w : World) (r : Route) : Bool := google r.provider && (googleOff w).isSome
+def shut (w : World) (r : Route) : Bool := google r.provider && googleStopped w
 
 def routeCands (w : World) (req : Req) (r : Route) : List Cand :=
   (w.pool.zipIdx.filter fun x => x.1.provider == r.provider && usable w x.1 && admits w req.only x.1).map
@@ -125,7 +144,8 @@ def best (req : Req) : List Cand → Option Cand
 
 def listed (w : World) (req : Req) : List Cand :=
   req.routes.flatMap fun r =>
-    (w.pool.zipIdx.filter fun x => x.1.provider == r.provider && admits w req.only x.1).map fun x => ⟨r, x.1, x.2⟩
+    (w.pool.zipIdx.filter fun x => x.1.provider == r.provider && x.1.sign != .never && admits w req.only x.1).map
+      fun x => ⟨r, x.1, x.2⟩
 
 def ahead (w : World) (req : Req) (d : Cand) (id : String) : Bool :=
   d.cred.id != id && (listed w req).all fun x => x.cred.id != id || before req d x
@@ -161,6 +181,7 @@ inductive Answer
   | wait (retry : Int) (primaryRetry : Int)
   | disabled (held : String) (retry : Int) (primaryRetry : Int)
   | notSignedIn
+  | signIn (id : String)
   | nothing
   | unknownOnly (name : String)
   deriving Repr, DecidableEq, Inhabited
@@ -170,8 +191,11 @@ def refusal (w : World) (req : Req) : Answer :=
     match googleOff w with
     | some held => .disabled held maxCooldownMs 0
     | none =>
-      if (openRoutes req).any (·.provider == acp) && !(cands w req).any (·.cred.kind == .acp) then .notSignedIn
-      else .nothing
+      match needsSignIn w with
+      | some id => .signIn id
+      | none =>
+        if (openRoutes req).any (·.provider == acp) && !(cands w req).any (·.cred.kind == .acp) then .notSignedIn
+        else .nothing
   else .nothing
 
 def choose (w : World) (now : Int) (req : Req) : Answer :=

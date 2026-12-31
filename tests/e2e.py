@@ -726,14 +726,13 @@ def test_acp_multi_instance(bin_path, tmp_dir):
     sdir = os.path.join(tmp_dir, "acp_multi_state")
     root = os.path.join(tmp_dir, "acp_multi_root")
     os.makedirs(sdir, mode=0o700, exist_ok=True)
-    names = ["agy3", "agy4", "agy1", "agy2"]
+    names = ["agy4", "agy1", "agy2"]
     with open(os.path.join(sdir, "auth.json"), "w") as f:
         json.dump({n: {"type": "acp", "provider": "antigravity-acp"} for n in names}, f)
     with open(os.path.join(sdir, "order"), "w") as f:
         f.write("\n".join(names) + "\n")
     acp_seed(root, "agy1", email="agy1@example.com")
     acp_seed(root, "agy2", email=None)
-    acp_seed(root, "agy3", email="agy3@example.com", token=False)
     acp_seed(root, "agy4", signed=False)
     env = {"AUTH_ROUTER_STATE_DIR": sdir, "AUTH_ROUTER_ACP_DIR": root}
 
@@ -756,7 +755,7 @@ def test_acp_multi_instance(bin_path, tmp_dir):
 
     lst = json.loads(run_cmd(bin_path, ["--direct", "json", "list"], env=env).stdout)
     notes = {c["name"]: c.get("note") for c in lst["credentials"]}
-    assert notes == {"agy1": "signed in as agy1@example.com", "agy2": "signed in", "agy3": "not signed in", "agy4": "not signed in"}, notes
+    assert notes == {"agy1": "signed in as agy1@example.com", "agy2": "signed in", "agy4": "not signed in"}, notes
 
     run_cmd(bin_path, ["--direct", "top", "agy2"], env=env)
     assert tok()["login"] == "agy2"
@@ -810,7 +809,7 @@ def test_acp_multi_instance(bin_path, tmp_dir):
     sdir2 = os.path.join(tmp_dir, "acp_none_state")
     os.makedirs(sdir2, mode=0o700, exist_ok=True)
     env2 = {"AUTH_ROUTER_STATE_DIR": sdir2, "AUTH_ROUTER_ACP_DIR": root}
-    for state in ({}, {"agy3": {"type": "acp", "provider": "antigravity-acp"}, "agy4": {"type": "acp", "provider": "antigravity-acp"}}):
+    for state in ({}, {"agy4": {"type": "acp", "provider": "antigravity-acp"}}):
         with open(os.path.join(sdir2, "auth.json"), "w") as f:
             json.dump(state, f)
         np = run_cmd(bin_path, ["--direct", "json", "token", "antigravity-acp", "gemini-4-neon"], env=env2, check=False)
@@ -819,6 +818,95 @@ def test_acp_multi_instance(bin_path, tmp_dir):
         assert n["ok"] is False and n["reason"] == "not_signed_in" and n["provider"] == "antigravity-acp", n
         assert "no signed-in antigravity-acp account" in n["error"] and n["retry"] == 0, n
     print("PASS antigravity-acp multi-instance select/rotate/cool/held/not-signed-in")
+
+
+def test_acp_signed_out(bin_path, tmp_dir, stops):
+    sdir = os.path.join(tmp_dir, "acp_out_state")
+    root = os.path.join(tmp_dir, "acp_out_root")
+    os.makedirs(sdir, mode=0o700, exist_ok=True)
+    acps = {n: {"type": "acp", "provider": "antigravity-acp"} for n in ("agy1", "agy3", "agy4")}
+    with open(os.path.join(sdir, "auth.json"), "w") as f:
+        json.dump(dict(acps, a1={"type": "api_key", "provider": "anthropic", "key": "sk-fallback"}), f)
+
+    def order(*names):
+        with open(os.path.join(sdir, "order"), "w") as f:
+            f.write("\n".join(names + ("a1",)) + "\n")
+
+    def sign_out():
+        acp_seed(root, "agy3", email="agy3@example.com", token=False)
+        token = os.path.join(root, "agy3", "antigravity-cli", "antigravity-oauth-token")
+        if os.path.exists(token):
+            os.unlink(token)
+
+    order("agy3", "agy4", "agy1")
+    acp_seed(root, "agy1")
+    sign_out()
+    acp_seed(root, "agy4", signed=False)
+    env = {"AUTH_ROUTER_STATE_DIR": sdir, "AUTH_ROUTER_ACP_DIR": root}
+
+    def tok(*more):
+        p = run_cmd(bin_path, ["--direct", "token", "antigravity-acp", "gemini-4-neon", "--json", *more], env=env, check=False)
+        return json.loads(p.stdout) if p.stdout.startswith("{") else {"ok": False, "error": p.stderr}
+
+    chain = ["--direct", "route", "antigravity-acp:gemini-4-neon", "anthropic:claude-opus-5-5", "--json"]
+    if not stops:
+        assert tok()["login"] == "agy1"
+        assert json.loads(run_cmd(bin_path, chain, env=env).stdout)["login"] == "agy1"
+        print("PASS signed-out antigravity-acp login is passed over (C reference)")
+        return
+
+    def stopped(reply):
+        assert reply["ok"] is False and "antigravity-acp:agy3 needs sign-in" in reply["error"], reply
+        assert "agy1" not in json.dumps(reply), reply
+
+    def wire():
+        p = run_cmd(bin_path, ["--direct", "json", "token", "antigravity-acp", "gemini-4-neon"], env=env, check=False)
+        return json.loads(p.stdout)
+
+    n = wire()
+    assert n["reason"] == "needs_sign_in" and n["held_id"] == "antigravity-acp:agy3" and n["retry"] == 0, n
+    stopped(tok())
+    for names in (("agy1", "agy4", "agy3"), ("agy4", "agy1", "agy3")):
+        order(*names)
+        stopped(tok())
+        stopped(tok("--only", "antigravity-acp:agy1"))
+        stopped(tok("--only", "antigravity-acp:agy1,antigravity-acp:agy3"))
+    fb = json.loads(run_cmd(bin_path, chain, env=env).stdout)
+    assert fb["login"] == "a1" and fb["is_fallback"] is True, fb
+    st = json.loads(run_cmd(bin_path, ["--direct", "json", "status"], env=env).stdout)
+    health = {c["name"]: c["health"] for c in st["credentials"]}
+    assert health["agy3"] == "needs sign-in" and health["agy1"].startswith("stopped, until: antigravity-acp:agy3"), health
+    run_cmd(bin_path, ["--direct", "enable", "google"], env=env)
+    stopped(tok())
+
+    sock = os.path.join(tmp_dir, "acp_out.sock")
+    proc = subprocess.Popen(
+        [bin_path, "daemon", "--socket", sock, "--state-dir", sdir, "--no-bg-refresh"],
+        env=dict(env, PATH=os.environ.get("PATH", "/usr/bin:/bin")), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        wait_for_daemon(bin_path, sock, env)
+        ask = {"v": 1, "op": "token", "provider": "antigravity-acp", "model": "gemini-4-neon"}
+        r = unix_rpc_raw(sock, json.dumps(ask))
+        assert r["ok"] is False and r["reason"] == "needs_sign_in", r
+        acp_seed(root, "agy3", email="agy3@example.com")
+        r = unix_rpc_raw(sock, json.dumps(ask))
+        assert r["ok"] is True and r["login"] == "agy1", r
+        sign_out()
+        r = unix_rpc_raw(sock, json.dumps(ask))
+        assert r["ok"] is False and r["reason"] == "needs_sign_in", r
+        assert unix_rpc_raw(sock, json.dumps({"v": 1, "op": "remove", "name": "agy3"}))["ok"] is True
+        r = unix_rpc_raw(sock, json.dumps(ask))
+        assert r["ok"] is True and r["login"] == "agy1", r
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+
+    with open(os.path.join(sdir, "auth.json"), "w") as f:
+        json.dump(acps, f)
+    os.unlink(os.path.join(root, "agy3", "crest-login.json"))
+    stopped(tok())
+    print("PASS signed-out antigravity-acp login stops Google until signed in again or removed; never signed in is skipped")
 
 
 def test_acp_only(bin_path, tmp_dir):
@@ -968,6 +1056,147 @@ os.chmod(p, 0o644)
     assert not os.path.exists(omp_log), "auth-router must never invoke omp"
     assert not os.path.exists(os.path.join(home, ".local")), "XDG_DATA_HOME must win over HOME"
     print("PASS native agy acp --login: argv, file-auth env, no token copy, zero omp calls")
+
+
+def test_signin_flows(bin_path, tmp_dir):
+    import base64
+    import hashlib
+    import urllib.parse
+    import urllib.request
+
+    seen = {"posts": [], "polls": {}, "cursor": 0}
+    jwt = "h." + base64.urlsafe_b64encode(json.dumps({"exp": 4000000000}).encode()).decode().rstrip("=") + ".s"
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def reply(self, code, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path, _, query = self.path.partition("?")
+            if path != "/cursor/poll":
+                return self.reply(404, {})
+            seen["cursor"] += 1
+            seen["verifier"] = urllib.parse.parse_qs(query)["verifier"][0]
+            if seen["cursor"] == 1:
+                return self.reply(404, {})
+            return self.reply(200, {"accessToken": jwt, "refreshToken": "cursor-ref"})
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+            flat = json.loads(raw) if raw.startswith("{") else dict(urllib.parse.parse_qsl(raw))
+            seen["posts"].append((self.path, flat))
+            if self.path == "/anthropic/token":
+                return self.reply(200, {"access_token": "an-acc", "refresh_token": "an-ref", "expires_in": 3600})
+            if self.path == "/device":
+                return self.reply(200, {"device_code": "dev-1", "user_code": "ABCD", "verification_uri": "https://fake.invalid/go",
+                                        "interval": 1, "expires_in": 60})
+            if self.path == "/xai/token":
+                n = seen["polls"]["xai"] = seen["polls"].get("xai", 0) + 1
+                if n == 1:
+                    return self.reply(400, {"error": "authorization_pending"})
+                return self.reply(200, {"access_token": "x-acc", "refresh_token": "x-ref", "expires_in": 3600})
+            if self.path == "/denied/token":
+                return self.reply(400, {"error": "access_denied"})
+            self.reply(404, {})
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    sdir = os.path.join(tmp_dir, "signin_state")
+    root = os.path.join(tmp_dir, "signin_root")
+    env = {
+        "AUTH_ROUTER_STATE_DIR": sdir,
+        "AUTH_ROUTER_ACP_DIR": root,
+        "CREST_AUTH_PORT": "0",
+        "CREST_AUTH_TOKEN_URL": base + "/anthropic/token",
+        "XAI_OAUTH_DEVICE_URL": base + "/device",
+        "XAI_OAUTH_TOKEN_URL": base + "/xai/token",
+        "META_OAUTH_DEVICE_URL": base + "/device",
+        "META_OAUTH_TOKEN_URL": base + "/denied/token",
+        "CURSOR_POLL_URL": base + "/cursor/poll",
+    }
+    penv = dict(env, PATH=os.environ.get("PATH", "/usr/bin:/bin"))
+
+    def stored(name):
+        with open(os.path.join(sdir, name)) as f:
+            return f.read()
+
+    def browser(how):
+        proc = subprocess.Popen([bin_path, "login", "main"], env=penv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True)
+        link = urllib.parse.urlparse(proc.stdout.readline().strip())
+        qs = {k: v[0] for k, v in urllib.parse.parse_qs(link.query).items()}
+        assert link.netloc == "claude.ai" and qs["code_challenge_method"] == "S256", qs
+        state = qs["state"]
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(state.encode()).digest()).rstrip(b"=").decode()
+        assert qs["code_challenge"] == challenge, qs
+        redirect = qs["redirect_uri"]
+        assert redirect.startswith("http://localhost:") and redirect.endswith("/callback"), redirect
+        loop = redirect.replace("localhost", "127.0.0.1")
+        if how == "paste":
+            out, err = proc.communicate(f"{redirect}?code=pasted&state={state}\n", timeout=10)
+        else:
+            try:
+                urllib.request.urlopen(loop.replace("/callback", "/other"), timeout=5)
+                raise AssertionError("a wrong path must be 404")
+            except urllib.error.HTTPError as e:
+                assert e.code == 404
+            with urllib.request.urlopen(f"{loop}?code={how}&state={'wrong' if how == 'bad' else state}", timeout=5) as r:
+                assert r.status == 200 and b"Signed in" in r.read()
+            out, err = proc.communicate(timeout=10)
+        return proc.returncode, out, err, redirect, state
+
+    try:
+        rc, out, err, _, _ = browser("bad")
+        assert rc != 0 and "state mismatch" in err and seen["posts"] == [], (rc, err)
+        rc, out, err, redirect, state = browser("called")
+        assert rc == 0 and "main\tready\texpires in" in out and "an-acc" not in out, (rc, out, err)
+        post = seen["posts"][-1][1]
+        assert post == {"grant_type": "authorization_code", "client_id": post["client_id"], "code": "called", "state": state,
+                        "redirect_uri": redirect, "code_verifier": state}, post
+        assert stored("logins").split("\t")[:3] == ["main", "an-acc", "an-ref"], stored("logins")
+        assert stored("order").split() == ["main"]
+        rc, out, err, _, _ = browser("paste")
+        assert rc == 0 and seen["posts"][-1][1]["code"] == "pasted", (rc, out, err)
+
+        r = run_cmd(bin_path, ["login", "xai"], env=env)
+        assert "Open https://fake.invalid/go and enter code: ABCD" in r.stdout and "xai\toauth\tready\tprovider xai" in r.stdout, r.stdout
+        assert seen["polls"]["xai"] == 2 and json.loads(stored("flows.json")) == {}
+        entry = json.loads(stored("auth.json"))["xai"]
+        assert entry["access"] == "x-acc" and entry["refresh"] == "x-ref" and entry["type"] == "oauth", entry
+        denied = run_cmd(bin_path, ["login", "meta", "m2"], env=env, check=False)
+        assert denied.returncode != 0 and "access_denied" in denied.stderr and json.loads(stored("flows.json")) == {}, denied.stderr
+
+        r = run_cmd(bin_path, ["login", "cursor"], env=env)
+        link = next(l for l in r.stdout.splitlines() if l.startswith("Open ")).split()[1]
+        qs = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(link).query))
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(seen["verifier"].encode()).digest()).rstrip(b"=").decode()
+        assert qs["challenge"] == challenge and seen["cursor"] == 2, qs
+        entry = json.loads(stored("auth.json"))["cursor"]
+        assert entry["access"] == jwt and entry["expires"] == 4000000000000 - 300000, entry
+
+        acp_seed(root, "agy9", signed=False)
+        r = run_cmd(bin_path, ["acp-confirm", "agy9", "agy9@example.com"], env=env)
+        assert "signed in as agy9@example.com" in r.stdout
+        assert stored("order").split()[0] == "agy9"
+        t = run_cmd(bin_path, ["--direct", "token", "antigravity-acp", "gemini-4-neon"], env=env)
+        assert t.stdout.strip() == os.path.join(root, "agy9")
+        bad = run_cmd(bin_path, ["acp-confirm", "agy8", "not-an-email"], env=env, check=False)
+        assert bad.returncode != 0 and "not a Google account" in bad.stderr, bad.stderr
+        nouse = run_cmd(bin_path, ["login", "xai", "main2", "extra"], env=env, check=False)
+        assert nouse.returncode != 0 and "usage" in nouse.stderr, nouse.stderr
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    print("PASS sign-in: PKCE callback/paste/state, device pending/refused, cursor poll, acp-confirm, flows.json")
 
 
 def test_daemon_rss_ceiling(bin_path, tmp_dir):
@@ -2985,9 +3214,11 @@ def test_stencil_oauth_quota_and_restricted(bin_path, tmp_dir):
 
 
 def main():
-    bin_path = sys.argv[1]
-    closure_size_file = sys.argv[2] if len(sys.argv) > 2 else None
-    store_paths_file = sys.argv[3] if len(sys.argv) > 3 else None
+    args = [a for a in sys.argv[1:] if a != "--lean"]
+    lean = "--lean" in sys.argv
+    bin_path = args[0]
+    closure_size_file = args[1] if len(args) > 1 else None
+    store_paths_file = args[2] if len(args) > 2 else None
     test_static_binary(bin_path)
     test_sizes(bin_path, closure_size_file, store_paths_file)
     with tempfile.TemporaryDirectory(prefix="auth-router-e2e-") as tmp:
@@ -2999,9 +3230,11 @@ def main():
         test_unfinished_and_acp_filtering(bin_path, tmp)
         test_acp_dir_resolution(bin_path, tmp)
         test_acp_multi_instance(bin_path, tmp)
+        test_acp_signed_out(bin_path, tmp, lean)
         test_acp_only(bin_path, tmp)
         test_acp_order(bin_path, tmp)
         test_acp_native_login(bin_path, tmp)
+        test_signin_flows(bin_path, tmp)
         test_daemon_rss_ceiling(bin_path, tmp)
         test_cross_provider_routing_and_chunking(bin_path, tmp)
         test_crest_auth_compat(bin_path, tmp)

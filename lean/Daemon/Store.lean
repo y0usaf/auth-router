@@ -168,13 +168,24 @@ def acpMarker (dir name : String) : IO Json := do
   let some bytes ← Disk.read s!"{← acpDir dir name}/crest-login.json" | return .null
   return (Json.readBytes bytes).getD .null
 
-def acpSigned (dir name : String) : IO Bool := do
-  let marker ← acpMarker dir name
-  if !(marker.getBool "signed" || marker.getStr "email" != "") then return false
+def acpTokenPath (dir name : String) : IO String := do
+  pure s!"{← acpDir dir name}/antigravity-cli/antigravity-oauth-token"
+
+def hasToken (path : String) : IO Bool := do
   try
-    let meta_ ← (System.FilePath.mk s!"{← acpDir dir name}/antigravity-cli/antigravity-oauth-token").metadata
+    let meta_ ← (System.FilePath.mk path).metadata
     return meta_.type == .file && meta_.byteSize > 0
   catch _ => return false
+
+def markerOf : Json → Marker
+  | marker@(.obj _) => if marker.getBool "signed" || marker.getStr "email" != "" then .confirmed else .unconfirmed
+  | _ => .unreadable
+
+def acpSign (dir name : String) : IO SignIn := do
+  pure (signOf (markerOf (← acpMarker dir name)) (← hasToken (← acpTokenPath dir name)))
+
+def acpSigned (dir name : String) : IO Bool := do
+  pure ((← acpSign dir name) == .on)
 
 def margin (provider : String) (kind : Kind) : Int :=
   if kind == .login || provider == "stencil" then 300000 else 60000
@@ -184,7 +195,7 @@ def staleAt (provider : String) (kind : Kind) (access : String) (expires : Int) 
 
 def loginCred (l : Login) : Cred :=
   { name := l.name, provider := "anthropic", id := s!"anthropic:{l.name}", kind := .login,
-    signed := l.access != "", staleAt := staleAt "anthropic" .login l.access l.expires }
+    sign := if l.access != "" then .on else .never, staleAt := staleAt "anthropic" .login l.access l.expires }
 
 def authCred (dir name : String) (entry : Json) : IO (Option Cred) := do
   let provider := providerOf name entry
@@ -192,8 +203,9 @@ def authCred (dir name : String) (entry : Json) : IO (Option Cred) := do
   match entry.getStr "type" with
   | "api_key" => return some cred
   | "oauth" =>
-    return some { cred with kind := .oauth, staleAt := staleAt provider .oauth (entry.getStr "access") (intAt entry "expires") }
-  | "acp" => return some { cred with kind := .acp, signed := ← acpSigned dir name }
+    let lost := google provider && entry.getStr "access" == "" && entry.getStr "refresh" == ""
+    return some { cred with kind := .oauth, sign := if lost then .out else .on, staleAt := staleAt provider .oauth (entry.getStr "access") (intAt entry "expires") }
+  | "acp" => return some { cred with kind := .acp, sign := ← acpSign dir name }
   | _ => return none
 
 def pool (dir : String) (s : Snapshot) : IO (List Cred) := do

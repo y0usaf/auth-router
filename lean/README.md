@@ -1,6 +1,6 @@
 # auth-router decision, in Lean
 
-The decision in `src/policy.c`, plus the parts of `src/daemon.c` and `src/store.c` that change what it sees, as one pure state machine: `step state now event` gives the next state and the replies. Around it, `Daemon/` keeps the C daemon's files, renews tokens and serves the C daemon's sockets and commands. It has no sign-in (`login`, `acp-confirm`) and no `quota`/`atop` yet, and nothing installs it.
+The decision in `src/policy.c`, plus the parts of `src/daemon.c` and `src/store.c` that change what it sees, as one pure state machine: `step state now event` gives the next state and the replies. Around it, `Daemon/` keeps the C daemon's files, renews tokens, signs in, reads quotas, draws `atop` and serves the C daemon's sockets and commands. Nothing installs it.
 
 - `AuthRouter/Decide.lean`: which login may serve a request.
 - `AuthRouter/Machine.lean`: holds, sign-ins, order, token renewal.
@@ -11,13 +11,19 @@ The decision in `src/policy.c`, plus the parts of `src/daemon.c` and `src/store.
 - `Daemon/Handle.lean`: the wire requests and replies.
 - `Daemon/Serve.lean`: the daemon. It polls `curl` through a pidfd and retries a held renewal lock on a timer, so no request waits behind another. The listener is `Files/Listen.lean` from `bot-tools`.
 - `Daemon/Cli.lean`: the commands of `src/main.c`. `auth-router-lean '{"op":"token","provider":"anthropic"}'` still answers one wire request and exits.
+- `Daemon/Client.lean`: one request, to the daemon or `--direct`.
+- `Daemon/Http.lean`: one HTTPS request through `curl`; the URL, headers and body go on its standard input, not its arguments.
+- `Daemon/Login.lean`: sign-in as in `src/oauth.c` and `src/main.c`: the Anthropic and Stencil PKCE flows with a loopback callback or a pasted address, device codes and Cursor polling kept in `flows.json`, and `agy acp --login` with `acp-confirm`.
+- `Daemon/Quota.lean`: the usage probes of `src/quota.c`. Each account is read by its own process of this program, so a slow provider does not stall the others; the daemon collects in a further process and keeps answering.
+- `Daemon/Atop.lean`: the table and full screen of `src/atop.c`, run by `quota` or by invoking the binary through a link named `atop`.
 
 Not Lean: `curl` (HTTPS), found on `PATH`. Building needs `martel` and `bot-tools` checked out beside this repo, as Noishe does; `martel` compiles `.lake/build/bin/auth-router-lean` to a static binary.
 
 Against the C code it differs on purpose:
 
 - A login whose renewal answers `invalid_grant` is set aside until it is signed in again or removed, and the request moves to the next ready login. Google logins (`antigravity-acp`, `google-antigravity`, `google-gemini-cli`) are the exception: all are held as disabled until `enable google`, and `enable google` is refused, naming the login, while a refused one is still there. `forget` does not clear a refusal.
-- Only a usage limit (429) moves from one Google login to another. A refused login, a 402, an organisation refusal (403) or a disabled hold on one of them shuts all three providers. A `model_not_found` takes that model away from all Google logins. A login is not passed over because it is signed out, `rotate_from` named it or its provider was excluded. `--only`, `--prefer`, `--top` and the stored order still choose a login. Other providers, API keys included, are as before.
+- Only a usage limit (429) moves from one Google login to another. A refused login, a 402, an organisation refusal (403) or a disabled hold on one of them shuts all three providers. A `model_not_found` takes that model away from all Google logins. A login is not passed over because `rotate_from` named it or its provider was excluded. `--only`, `--prefer`, `--top` and the stored order still choose a login. Other providers, API keys included, are as before.
+- A signed-out Google login (it was signed in and its token is gone, or nothing on disk says whether it ever was) stops all of Google until it is signed in again or removed. Requests answer `needs_sign_in` with `held_id`, `--only` another account is refused too, and `enable google` does not change it. `status` says `needs sign-in` for it and `stopped` for the other Google logins. A login that has never signed in (its `crest-login.json` records no sign-in) is not a candidate and is skipped; named with `--only`, it answers `not_signed_in`. The C code skips both.
 - A login and model can carry both a usage-limit hold and a disabled hold, so a 429 reported while it is disabled is kept and the longer one wins.
 - A request that waited for a renewal is decided again, so a hold placed meanwhile applies.
 - Stopping the daemon leaves a running `curl` alone. It keeps the renewal lock until it ends, and whoever renews that login next uses its reply. Replies left on disk are otherwise recorded when the daemon starts.
@@ -33,6 +39,9 @@ python3 parity/refresh.py OUT
 python3 parity/oracle.py OUT
 python3 parity/store.py OUT .lake/build/bin/auth-router-lean 40 1
 python3 parity/renew.py OUT .lake/build/bin/auth-router-lean
+mkdir OUT/bin && cp .lake/build/bin/auth-router-lean OUT/bin/auth-router
+ln -s auth-router OUT/bin/atop && ln -s auth-router OUT/bin/crest-auth
+python3 ../tests/e2e.py OUT/bin/auth-router --lean
 ```
 
-`store.py` and `renew.py` run the built binary on fake logins: `store.py` against the C daemon on copies of the same state, `renew.py` against a stand-in token server, with `kill -9` during renewal.
+`tests/e2e.py --lean` runs the built binary against fake providers; without `--lean` it expects the C behaviour for a signed-out Google login. `store.py` and `renew.py` run the built binary on fake logins: `store.py` against the C daemon on copies of the same state, `renew.py` against a stand-in token server, with `kill -9` during renewal.

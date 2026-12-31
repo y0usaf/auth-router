@@ -8,7 +8,7 @@ structure Serves (w : World) (now : Int) (req : Req) (c : Cand) : Prop where
   stored : c.cred ∈ w.pool
   provider : c.cred.provider = c.route.provider
   admitted : admits w req.only c.cred = true
-  google : google c.route.provider = true → googleOff w = none
+  google : google c.route.provider = true → googleOff w = none ∧ needsSignIn w = none
   ready : loginState w now c.route.model c.cred = .ready
   turn : inTurn w now req c = true
 
@@ -32,7 +32,7 @@ theorem picks_serves {w now req c} (h : c ∈ picks w now req) : Serves w now re
     obtain ⟨x, ⟨mem, ⟨prov, _⟩, adm⟩, rfl⟩ := h
     refine ⟨asked, open_, List.fst_mem_of_mem_zipIdx mem, prov, adm, fun google => ?_, ready, turn⟩
     have google : AuthRouter.google r.provider = true := google
-    simpa [shut, google] using notShut
+    simpa [shut, googleStopped, google] using notShut
 
 theorem serves_readyCands {w now req c} (h : Serves w now req c) :
     ∃ pos, (⟨c.route, c.cred, pos⟩ : Cand) ∈ readyCands w now req := by
@@ -45,7 +45,7 @@ theorem serves_readyCands {w now req c} (h : Serves w now req c) :
     simp [openRoutes, h.asked, h.notExcluded]
   have notShut : shut w c.route = false := by
     by_cases google : AuthRouter.google c.route.provider = true
-    · simp [shut, h.google google]
+    · simp [shut, googleStopped, h.google google]
     · simp [shut, google]
   simp only [readyCands, List.mem_filter, beq_iff_eq]
   refine ⟨?_, h.ready⟩
@@ -257,7 +257,7 @@ theorem serves_not_refused {w now req c} (serves : Serves w now req c) :
 theorem serves_not_google {w now req c} (serves : Serves w now req c)
     (off : ∃ h ∈ w.holds, h.lasting = true) : google c.cred.provider = false := by
   refine Bool.eq_false_iff.mpr fun isGoogle => ?_
-  have open_ := serves.google (serves.provider ▸ isGoogle)
+  have open_ := (serves.google (serves.provider ▸ isGoogle)).1
   obtain ⟨h, mem, lasting⟩ := off
   simp only [googleOff, Option.map_eq_none_iff, List.find?_eq_none] at open_
   exact open_ h mem lasting
@@ -627,7 +627,7 @@ theorem choose_google_off {w now req} (off : ∃ h ∈ w.holds, h.lasting = true
   have none_ : cands w req = [] := by
     simp only [cands, List.flatMap_eq_nil_iff]
     intro r mem
-    simp [shut, onlyGoogle r mem, found]
+    simp [shut, googleStopped, onlyGoogle r mem, found]
   have anyGoogle : (openRoutes req).any (google ·.provider) = true := by
     obtain ⟨r, mem⟩ := List.exists_mem_of_ne_nil _ someRoute
     exact List.any_eq_true.mpr ⟨r, mem, onlyGoogle r mem⟩
@@ -1267,5 +1267,227 @@ theorem refused_google_login_keeps_google_off {id} (isGoogle : googleId id = tru
         exact off
       · exact google_stays_off off enable_
     exact ih _ off' (refusal_stays refused here.1 here.2) fun y mem => kept y (List.mem_cons_of_mem _ mem)
+
+theorem only_an_unconfirmed_marker_is_never_signed_in (m token) :
+    signOf m token = .never ↔ m = .unconfirmed := by
+  cases m <;> cases token <;> simp [signOf]
+
+theorem a_confirmed_login_without_its_token_is_signed_out : signOf .confirmed false = .out := rfl
+
+theorem an_unreadable_marker_is_signed_out (token) : signOf .unreadable token = .out := by
+  cases token <;> rfl
+
+theorem needsSignIn_of_mem {w : World} {x} (mem : x ∈ w.pool) (out : signedOut x = true) :
+    ∃ y ∈ w.pool, signedOut y = true ∧ needsSignIn w = some y.id := by
+  unfold needsSignIn
+  cases first : w.pool.find? signedOut with
+  | none => exact absurd out (List.find?_eq_none.mp first x mem)
+  | some y => exact ⟨y, List.mem_of_find?_eq_some first, List.find?_some first, rfl⟩
+
+theorem signed_out_google_login_stops_google {s now e t c f p n x}
+    (mem : x ∈ (step s now e).1.pool) (out : signedOut x = true)
+    (h : Output.reply t (.give c f p n) ∈ (step s now e).2) : google c.cred.provider = false := by
+  have ⟨_, serves⟩ := every_login_handed_out_is_ready h
+  refine Bool.eq_false_iff.mpr fun isGoogle => ?_
+  have open_ := (serves.google (serves.provider ▸ isGoogle)).2
+  obtain ⟨y, _, _, found⟩ := needsSignIn_of_mem (w := (step s now e).1.toWorld) mem out
+  rw [found] at open_
+  simp at open_
+
+theorem signed_out_login_is_never_handed_out {s now e t c f p n}
+    (h : Output.reply t (.give c f p n) ∈ (step s now e).2) : c.cred.sign = .on := by
+  have ⟨_, serves⟩ := every_login_handed_out_is_ready h
+  simpa [Cred.signed] using (serves_not_refused serves).2.1
+
+theorem signed_out_google_login_answers_needs_sign_in {w now req x}
+    (mem : x ∈ w.pool) (out : signedOut x = true) (noHold : googleOff w = none)
+    (onlyGoogle : ∀ r ∈ openRoutes req, google r.provider = true) (someRoute : openRoutes req ≠ [])
+    (matched : unmatched w req = none) (single : ordered req.only = false) :
+    ∃ y ∈ w.pool, signedOut y = true ∧ answer w now req = .signIn y.id := by
+  obtain ⟨y, inPool, isOut, found⟩ := needsSignIn_of_mem mem out
+  refine ⟨y, inPool, isOut, ?_⟩
+  have none_ : cands w req = [] := by
+    simp only [cands, List.flatMap_eq_nil_iff]
+    intro r asked
+    simp [shut, googleStopped, onlyGoogle r asked, found]
+  have anyGoogle : (openRoutes req).any (google ·.provider) = true := by
+    obtain ⟨r, asked⟩ := List.exists_mem_of_ne_nil _ someRoute
+    exact List.any_eq_true.mpr ⟨r, asked, onlyGoogle r asked⟩
+  simp [answer, matched, single, choose, picks, offered, readyCands, waits, none_, best, refusal, anyGoogle,
+    noHold, found]
+
+theorem mem_pickOrder {x : Cred} : ∀ (names : List String) (pool : List Cred), x ∈ pool → x ∈ pickOrder names pool := by
+  intro names
+  induction names with
+  | nil => simp [pickOrder]
+  | cons n ns ih =>
+    intro pool mem
+    simp only [pickOrder]
+    split
+    · rename_i c _
+      by_cases same : x = c
+      · exact same ▸ List.mem_cons_self
+      · exact List.mem_cons_of_mem _ (ih _ ((List.mem_erase_of_ne same).mpr mem))
+    · exact ih _ mem
+
+theorem mem_rotate {x : Cred} {pool : List Cred} (provider : String) (mem : x ∈ pool) : x ∈ rotate provider pool := by
+  unfold rotate
+  split
+  · rename_i c _
+    by_cases same : x = c
+    · exact List.mem_append_right _ (by simp [same])
+    · exact List.mem_append_left _ ((List.mem_erase_of_ne same).mpr mem)
+  · exact mem
+
+def StillOut (pool : List Cred) (name : String) : Prop := ∃ x ∈ pool, x.name = name ∧ signedOut x = true
+
+theorem restale_keeps_out {pool name} (id staleAt) (out : StillOut pool name) :
+    StillOut (restale id staleAt pool) name := by
+  obtain ⟨x, mem, same, isOut⟩ := out
+  refine ⟨_, List.mem_map.mpr ⟨x, mem, rfl⟩, ?_⟩
+  split <;> exact ⟨same, isOut⟩
+
+theorem signed_out_google_login_stays {s : State} {now e name} (out : StillOut s.pool name)
+    (notSigned : ∀ c, e = .call .full (.save c) → c.name ≠ name) (notRemoved : e ≠ .call .full (.remove name)) :
+    StillOut (step s now e).1.pool name := by
+  cases e with
+  | call who cmd =>
+    by_cases ok : allowed who cmd = true
+    · simp only [step, ok, ↓reduceIte]
+      cases cmd with
+      | ask tag req at_ =>
+        simp only [run1]
+        rw [congrArg World.pool (settle_world _ _ _ _ _)]
+        exact out
+      | save c =>
+        cases who
+        · have other : c.name ≠ name := notSigned c rfl
+          obtain ⟨x, mem, same, isOut⟩ := out
+          refine ⟨x, ?_, same, isOut⟩
+          have kept : entry c.name (c.kind == .login) x = false := by
+            simp [entry, same, Ne.symm other]
+          simp only [run1, upsert]
+          split
+          · exact List.mem_map.mpr ⟨x, mem, by simp [kept]⟩
+          · exact List.mem_append_left _ mem
+        · simp [allowed] at ok
+      | remove gone =>
+        cases who
+        · have other : gone ≠ name := fun same => notRemoved (by rw [same])
+          obtain ⟨x, mem, same, isOut⟩ := out
+          refine ⟨x, ?_, same, isOut⟩
+          simp only [run1]
+          refine List.mem_filter.mpr ⟨mem, ?_⟩
+          simp [named, entry, same, Ne.symm other]
+        · simp [allowed] at ok
+      | reorder names =>
+        obtain ⟨x, mem, same⟩ := out
+        exact ⟨x, mem_pickOrder _ _ mem, same⟩
+      | rotate provider =>
+        obtain ⟨x, mem, same⟩ := out
+        exact ⟨x, mem_rotate _ mem, same⟩
+      | forget login => exact out
+      | enableGoogle => simp only [run1]; split <;> exact out
+      | _ =>
+        all_goals
+          simp only [run1]
+          split <;> exact out
+    · simp only [step, ok, Bool.false_eq_true, ↓reduceIte]
+      exact out
+  | renewed login gen result =>
+    have kept : (shutIfGoogle (closed s login) now login result).pool = s.pool := by
+      unfold shutIfGoogle
+      split <;> rfl
+    have pool : ∀ (fresh : Option String) (asks : List Ask) (u : State),
+        (settleAll now fresh u asks).1.pool = u.pool :=
+      fun fresh asks u => congrArg World.pool (settleAll_world now fresh asks u)
+    by_cases known : s.renewing.contains (login, gen) = true
+    · simp only [step, known, ↓reduceIte, finish]
+      split
+      · cases result with
+        | renewed staleAt => simp only [pool]; rw [kept]; exact restale_keeps_out _ _ out
+        | refused => simp only [pool]; rw [kept]; exact out
+        | failed => rw [kept]; exact out
+      · rw [pool, kept]
+        exact out
+    · simp only [step, known, Bool.false_eq_true, ↓reduceIte]
+      exact out
+  | early login =>
+    simp only [step]
+    rw [congrArg World.pool (renewEarly_keeps s login).1]
+    exact out
+
+theorem signed_out_google_login_is_never_skipped {name} : ∀ (events : List (Int × Event)) (s : State),
+    StillOut s.pool name →
+    (∀ x ∈ events, (∀ c, x.2 = .call .full (.save c) → c.name ≠ name) ∧ x.2 ≠ .call .full (.remove name)) →
+    ∀ {now e t c f p n}, (∀ d, e = .call .full (.save d) → d.name ≠ name) → e ≠ .call .full (.remove name) →
+    Output.reply t (.give c f p n) ∈ (step (run s events) now e).2 → google c.cred.provider = false := by
+  intro events
+  induction events with
+  | nil =>
+    intro s out _ now e t c f p n notSigned notRemoved h
+    obtain ⟨x, mem, _, isOut⟩ := signed_out_google_login_stays (now := now) out notSigned notRemoved
+    exact signed_out_google_login_stops_google mem isOut h
+  | cons y rest ih =>
+    intro s out kept now e t c f p n notSigned notRemoved h
+    have here := kept y List.mem_cons_self
+    exact ih _ (signed_out_google_login_stays (now := y.1) out here.1 here.2)
+      (fun z mem => kept z (List.mem_cons_of_mem _ mem)) notSigned notRemoved h
+
+theorem never_signed_in_login_is_no_candidate {w req} : ∀ d ∈ listed w req, d.cred.sign ≠ .never := by
+  intro d mem
+  simp only [listed, List.mem_flatMap, List.mem_map, List.mem_filter, Bool.and_eq_true, bne_iff_ne] at mem
+  obtain ⟨_, _, x, ⟨_, ⟨_, signed⟩, _⟩, rfl⟩ := mem
+  exact signed
+
+theorem listed_login_is_stored {w req} : ∀ d ∈ listed w req, d.cred ∈ w.pool ∧ d.cred.provider = d.route.provider := by
+  intro d mem
+  simp only [listed, List.mem_flatMap, List.mem_map, List.mem_filter, Bool.and_eq_true, beq_iff_eq] at mem
+  obtain ⟨_, _, x, ⟨inside, ⟨provider, _⟩, _⟩, rfl⟩ := mem
+  exact ⟨List.fst_mem_of_mem_zipIdx inside, provider⟩
+
+theorem never_signed_in_login_stops_nothing {w : World} (none_ : ∀ x ∈ w.pool, x.sign ≠ .out) :
+    needsSignIn w = none := by
+  simp only [needsSignIn, Option.map_eq_none_iff, List.find?_eq_none]
+  intro x mem
+  simp [signedOut, none_ x mem]
+
+theorem never_signed_in_login_is_skipped {w now req} {c : Cand} (asked : c.route ∈ req.routes)
+    (notExcluded : excluded req c.route = false) (stored : c.cred ∈ w.pool)
+    (provider : c.cred.provider = c.route.provider) (admitted : admits w req.only c.cred = true)
+    (ready : loginState w now c.route.model c.cred = .ready) (on : googleOff w = none)
+    (others : ∀ x ∈ w.pool, google x.provider = true → x ≠ c.cred → x.sign = .never) :
+    ∃ d f p n, choose w now req = .give d f p n ∧ d.cred.sign = .on := by
+  have signedIn : c.cred.sign = .on := by simpa [Cred.signed] using (ready_usable ready).1
+  have noneOut : needsSignIn w = none ∨ google c.route.provider = false := by
+    by_cases isGoogle : google c.route.provider = true
+    · refine .inl ?_
+      simp only [needsSignIn, Option.map_eq_none_iff, List.find?_eq_none]
+      intro x mem out
+      simp only [signedOut, Bool.and_eq_true, beq_iff_eq] at out
+      by_cases same : x = c.cred
+      · rw [same, signedIn] at out
+        exact absurd out.2 (by decide)
+      · rw [others x mem out.1 same] at out
+        exact absurd out.2 (by decide)
+    · exact .inr (by simpa using isGoogle)
+  have turn : inTurn w now req c = true := by
+    simp only [inTurn, Bool.or_eq_true, List.all_eq_true]
+    refine .inr fun d mem => ?_
+    by_cases isGoogle : google d.route.provider = true
+    · by_cases first : ahead w req d c.cred.id = true
+      · have differ : d.cred.id ≠ c.cred.id := by
+          simp only [ahead, Bool.and_eq_true, bne_iff_ne] at first
+          exact first.1
+        have inside := listed_login_is_stored d mem
+        have other : d.cred ≠ c.cred := fun same => differ (by rw [same])
+        exact absurd (others d.cred inside.1 (inside.2 ▸ isGoogle) other) (never_signed_in_login_is_no_candidate d mem)
+      · simp [first]
+    · simp [isGoogle]
+  obtain ⟨d, f, p, n, give⟩ := serves_gives (c := c) (w := w) (now := now) (req := req)
+    ⟨asked, notExcluded, stored, provider, admitted,
+      fun isGoogle => ⟨on, noneOut.resolve_right (by simp [isGoogle])⟩, ready, turn⟩
+  refine ⟨d, f, p, n, give, ?_⟩
+  simpa [Cred.signed] using (ready_usable (choose_serves give).ready).1
 
 end AuthRouter

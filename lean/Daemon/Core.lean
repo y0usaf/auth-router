@@ -58,7 +58,7 @@ def prepare (dir : String) (m : Mem) (id : String) (t : Target) (lock : UInt32) 
   let m ← reload dir m
   let settled : Option Renewal :=
     if m.state.refused.contains id then some .refused
-    else if googleId id && (googleOff m.state.toWorld).isSome then some (.renewed none)
+    else if googleId id && googleStopped m.state.toWorld then some (.renewed none)
     else none
   match settled with
   | some result => pure (m, .done { result })

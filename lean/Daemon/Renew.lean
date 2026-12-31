@@ -122,11 +122,11 @@ structure Running where
   out : UInt32
   err : UInt32
 
-def spawnCurl (text : String) (keep : UInt32) : IO Running := do
+def spawnPiped (cmd : String) (args : Array String) (input : ByteArray) (keep : Option UInt32) : IO Running := do
   let inp ← memory
   let out ← memory
   let err ← memory
-  if !(← Sys.writeAll inp text.toUTF8) then Disk.fail "cannot prepare a token request"
+  if !(← Sys.writeAll inp input) then Disk.fail s!"cannot prepare input for {cmd}"
   let _ ← Sys.call 8 inp.toUSize 0 0
   let old ← [0, 1, 2].mapM fun (std : USize) => do
     pure (std.toNat.toUInt32, (← Disk.check "keep a stream" (← Sys.call 72 std 1030 10)).toUInt32)
@@ -134,26 +134,32 @@ def spawnCurl (text : String) (keep : UInt32) : IO Running := do
     point 0 inp
     point 1 out
     point 2 err
-    inherited keep true
+    if let some fd := keep then inherited fd true
     let child ← IO.Process.spawn
-      { cmd := "curl", args := #["-q", "-K", "-"], stdin := .inherit, stdout := .inherit, stderr := .inherit, setsid := true }
+      { cmd, args, stdin := .inherit, stdout := .inherit, stderr := .inherit, setsid := true }
     pure { child, out, err }
   catch e =>
     Sys.closeFd out
     Sys.closeFd err
     throw e
   finally
-    inherited keep false
+    if let some fd := keep then inherited fd false
     for (std, fd) in old do
       point std fd
       Sys.closeFd fd
     Sys.closeFd inp
 
-def taken (fd : UInt32) : IO String := do
+def spawnCurl (text : String) (keep : Option UInt32) : IO Running :=
+  spawnPiped "curl" #["-q", "-K", "-"] text.toUTF8 keep
+
+def drained (fd : UInt32) : IO ByteArray := do
   let _ ← Sys.call 8 fd.toUSize 0 0
   let bytes ← Files.Disk.readAll fd .empty
   Sys.closeFd fd
-  pure ((String.fromUTF8? bytes).getD "")
+  pure bytes
+
+def taken (fd : UInt32) : IO String := do
+  pure ((String.fromUTF8? (← drained fd)).getD "")
 
 def finishCurl (r : Running) : IO (UInt32 × Nat × String) := do
   let code ← r.child.wait
@@ -162,7 +168,9 @@ def finishCurl (r : Running) : IO (UInt32 × Nat × String) := do
   pure (code, status.toNat?.getD 0, said.trimAscii.toString)
 
 def curlTrouble (code : UInt32) (said : String) : String :=
-  let what := if code == 60 then "TLS certificate verification failed, " else if code == 18 then "truncated reply, " else ""
+  let what := if code == 60 then "TLS certificate verification failed, "
+    else if code == 18 || (code == 56 && (said.splitOn "unexpected eof").length > 1) then "truncated reply, "
+    else if (said.splitOn "chunk").length > 1 then "bad chunked reply, " else ""
   s!"no reply from the token server ({what}curl exit {code}){if said == "" then "" else ": " ++ said}"
 
 def base64 (s : String) : ByteArray :=
@@ -263,7 +271,7 @@ def launch (dir : String) (t : Target) (sent : String) (lock : UInt32) (withScop
   let journal := s!"{dir}/{journalName t sent}"
   let text ← config (← request t sent withScope) journal
   Disk.withFile journal 0x241 fun _ => pure ()
-  spawnCurl text lock
+  spawnCurl text (some lock)
 
 def land (dir : String) (t : Target) (sent : String) (withScope : Bool) (running : Running) : IO Answered := do
   let journal := s!"{dir}/{journalName t sent}"

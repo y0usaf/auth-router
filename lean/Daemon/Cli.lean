@@ -1,89 +1,8 @@
-import Daemon.Serve
+import Daemon.Atop
 
 namespace Daemon
 
 open AuthRouter Tsp Files
-
-def direct (dir : String) (req : Json) : IO (List (String × Json)) := do
-  try
-    let m ← recover dir
-    let (m, next) ← handle dir m .full {} req
-    match next with
-    | .reply fields => pure fields
-    | .ask ask at_ =>
-      let (m, out) ← event dir m (.call .full (.ask 0 ask at_))
-      let (m, out, why) ← renewals dir (4 * m.state.pool.length + 4) m out [] ""
-      for o in out do
-        match o with
-        | .signInAgain id => complain s!"{id} was refused; sign it in again"
-        | .reply _ answer => return ← answerFields dir m answer
-        | .renewFailed _ id => Disk.fail s!"{id} refresh: {why}"
-        | _ => pure ()
-      Disk.fail "no reply"
-  catch e => pure (failure (toString e))
-
-def answerWait : Nat := 30000
-def maxAnswer : Nat := 1024 * 1024
-
-def trusted (fd : UInt32) : IO Bool := Sys.withPage fun page => do
-  Sys.poke page (Sys.zeros 12 ++ Sys.le 4 12)
-  let r ← Posix.syscall6 55 fd.toUSize 1 17 page (page + 12) 0
-  let got ← Sys.peek page 16
-  pure (!Sys.failed r && Sys.readLe got 12 4 == 12 && Sys.readLe got 4 4 == (← uid))
-
-partial def heard (fd : UInt32) (deadline : Nat) (held : ByteArray) : IO ByteArray := do
-  if held.data.contains 10 then return held
-  if held.size > maxAnswer then Disk.fail "daemon response exceeds maximum size"
-  let now ← IO.monoMsNow
-  if now ≥ deadline then Disk.fail "daemon response timeout"
-  if (← Sys.poll [fd] (some (min 1000 (deadline - now)))).isEmpty then heard fd deadline held
-  else
-    match ← Sys.readSome fd with
-    | .data bytes => heard fd deadline (held ++ bytes)
-    | .later => heard fd deadline held
-    | .closed => pure held
-
-def remote (path : String) (req : Json) (wait : Nat := answerWait) : IO (Option (List (String × Json))) := do
-  if path.utf8ByteSize ≥ 108 then Disk.fail "socket path too long"
-  match ← Sys.connectUnix path with
-  | .error n =>
-    if n == 2 || n == 111 then return none
-    Disk.fail s!"connect {path}: {Disk.errorName n}"
-  | .ok fd =>
-    try
-      if !(← trusted fd) then Disk.fail s!"untrusted daemon socket: {path}"
-      if !(← Sys.writeAll fd (req.text true ++ "\n").toUTF8) then Disk.fail "daemon write failed"
-      let bytes ← heard fd ((← IO.monoMsNow) + wait) .empty
-      let line := bytes.extract 0 ((bytes.findIdx? (· == 10)).getD bytes.size)
-      match Json.readBytes line with
-      | some (.obj fields) => pure (some fields)
-      | _ => Disk.fail "invalid daemon JSON response"
-    finally Sys.closeFd fd
-
-structure Options where
-  socket : String
-  dir : String
-  direct : Bool
-
-def ask (o : Options) (req : Json) : IO (List (String × Json)) := do
-  if !o.direct then
-    if let some reply ← remote o.socket req then return reply
-  direct o.dir req
-
-def wire (op : String) (fields : List (String × Json)) : Json :=
-  .obj (("v", num 1) :: ("op", enc op) :: fields)
-
-def print (fields : List (String × Json)) : IO Unit := IO.println ((Json.obj fields).text true)
-
-def echo (j : Json) : IO Unit := IO.println (j.text true)
-
-def okay (fields : List (String × Json)) : Bool := (Json.obj fields).getBool "ok"
-
-def checked (o : Options) (req : Json) : IO Json := do
-  let reply ← ask o req
-  let j := Json.obj reply
-  if !okay reply then Disk.fail (if j.getStr "error" == "" then "operation failed" else j.getStr "error")
-  pure j
 
 def usage : String :=
   "usage: auth-router [--socket PATH] [--state-dir PATH] [--direct] <command> [args]\ncommands:\n" ++
@@ -94,8 +13,10 @@ def usage : String :=
   "  enable google           ends the disabled hold on every Google account. No bot runs it without y0usaf's explicit yes.\n" ++
   "  token <provider> [model] [--prefer ID] [--top ID] [--rotate-from ID] [--only ID[,ID...]] [--now-ms MS] [--json]\n" ++
   "  route <provider:model ...> [--exclude-provider P] [--prefer ID] [--top ID] [--rotate-from ID] [--only ID] [--now-ms MS] [--json]\n" ++
-  "  json <subcommand> [args]\n" ++
-  "sign-in (login, acp-confirm) and quota are not in auth-router-lean yet"
+  "  login [provider] <name>   sign in: anthropic, antigravity-acp, stencil or a device-code provider\n" ++
+  "  acp-confirm <name> <email>\n" ++
+  "  quota [--json]          (also installed as atop: live quota table)\n" ++
+  "  json <subcommand> [args]"
 
 structure Picks where
   fields : List (String × Json) := []
@@ -312,7 +233,25 @@ def run (o : Options) (command : String) (rest : List String) : IO UInt32 := do
     else refused reply "route"
     return if status == 200 then 0 else 1
   | "json" => jsonCommand o rest
-  | "login" | "acp-confirm" | "quota" => Disk.fail s!"{command} is not in auth-router-lean yet"
+  | "login" =>
+    loginCommand rest
+    return 0
+  | "acp-confirm" =>
+    let [name, email] := rest | Disk.fail s!"unknown command: {command}"
+    acpConfirm name email
+    say s!"{name} is signed in as {email} and is the active Antigravity account."
+    return 0
+  | "quota" => atop rest { socket := o.socket, dir := o.dir, direct := o.direct } true
+  | "__probe" =>
+    let [id, fails] := rest | Disk.fail "a probe takes an account and a count"
+    echo (← probe o.dir id (fails.toNat?.getD 0))
+    return 0
+  | "__quota" =>
+    echo (.obj (← quotaCollect o.dir (fieldsOf (Json.readBytes (← Disk.readAll 0 .empty)))))
+    return 0
+  | "__fetch" =>
+    fetchWorker { socket := o.socket, dir := o.dir, direct := o.direct }
+    return 0
   | _ => Disk.fail s!"unknown command: {command}"
 
 def globals : List String → Options → Options × List String
