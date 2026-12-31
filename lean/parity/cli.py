@@ -8,14 +8,10 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
-from seeds import ACP, ADDABLE, ENTRIES, LOGINS, MIN, MODELS, ORDERS, PROVIDERS, cid, seed
+from seeds import ACP, ADDABLE, ENTRIES, LOGINS, MIN, MODELS, ORDERS, PROVIDERS, cid, google, seed, unmatched
 
 def lean_cred(name, provider, kind):
     return [name, provider, cid(provider, name), {"api_key": "apiKey"}.get(kind, kind), "1", "-"]
-
-
-def google(cid_):
-    return cid_ == ACP or cid_.startswith(ACP + ":")
 
 
 def same_holds(path, lean_rows, t0, args, stats):
@@ -36,7 +32,10 @@ def same_holds(path, lean_rows, t0, args, stats):
         key = (i, m, disabled)
         refused_org = google(i) and m == "" and (i, "", True) in lean and lean[i, "", True][0] == 253402300799000 and "403" in args
         beside = (i, m, not disabled) in lean and (key not in c or (key in lean and (lean[key][1] == "reset" or lean[key][0] >= c[key][0])))
-        if refused_org:
+        unpaid = google(i) and args[-1] == "402" and (i, "", True) in lean and lean[i, "", True][0] == 253402300799000
+        if unpaid:
+            stats["google_402_disables"] += 1
+        elif refused_org:
             stats["google_org_refusal_disables"] += 1
         elif beside:
             stats["second_hold_kept_beside_disabled"] += 1
@@ -109,7 +108,8 @@ def sequence(binary, build, rng, steps, stats):
                 unsigned = not p.stdout and "no signed-in antigravity-acp account" in p.stderr
                 assert unsigned or p.stdout.startswith("{"), (args, p.returncode, p.stdout, p.stderr)
                 reply = {"reason": "not_signed_in"} if unsigned else json.loads(p.stdout)
-                asks.append((args, only, known.copy(), reply))
+                missed = {m for i, m in tell([["misses"]]) if google(i)}
+                asks.append((args, only, known.copy(), reply, routes, rot, missed))
                 replies += [x[2:] for x in tell(lean) if x[0] == "reply"]
                 lean = []
                 log.append(args)
@@ -180,13 +180,21 @@ def sequence(binary, build, rng, steps, stats):
         proc.stdin.close()
         assert proc.wait() == 0
         assert len(replies) == len(asks), (len(replies), len(asks))
-        for (args, only, names, c_), row in zip(asks, replies):
-            compare(args, only, names, c_, row, log, stats)
+        for ask_, row in zip(asks, replies):
+            compare(*ask_, row, log, stats)
 
 
-def compare(args, only, names, c, row, log, stats):
+def compare(args, only, names, c, routes, rot, missed, row, log, stats):
     status, has, login, provider, model, rank, fallback, primary, retry, secs, ready, unsigned, disabled, held = row
     stats["asks"] += 1
+    unknown = unmatched(only, {cid(p, n): p for n, p in names.items()}, {p for p, _ in routes})
+    if unknown or status == "400":
+        if unknown and status == "400":
+            stats["unmatched_only_errors"] += 1
+        else:
+            stats["unexplained"] += 1
+            print("args", args, "expected unmatched", unknown, "Lean", row)
+        return
     stats["disabled" if disabled == "1" else "unsigned" if unsigned == "1" else "ordered " * ("," in only) + status] += 1
     bare = [x for x in only.split(",") if x and ":" not in x and x in names.values()]
     if unsigned == "1" or c.get("reason") == "not_signed_in":
@@ -213,6 +221,11 @@ def compare(args, only, names, c, row, log, stats):
         return
     if bare:
         stats["bare_only_differences"] += 1
+        return
+    asked_acp = any(p == ACP for p, _ in routes)
+    stopped = any(m in missed for p, m in routes if p == ACP)
+    if asked_acp and (stopped or names.get(rot) == ACP) and not (provider == ACP and model in missed):
+        stats["google_turn_differences"] += 1
         return
     stats["unexplained"] += 1
     if stats["unexplained"] <= 3:

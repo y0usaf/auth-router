@@ -59,13 +59,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class World:
-    def __init__(self, build, lean, logins=(), oauth=(), plan=None):
+    def __init__(self, build, lean, logins=(), oauth=(), plan=None, expires=1000, keys=(), acp=()):
         self.binary_c, self.binary_lean = f"{build}/auth-router-c", lean
         self.tmp = tempfile.TemporaryDirectory()
         self.root = self.tmp.name
         os.mkdir(f"{self.root}/state", 0o700)
         self.write("logins", "".join(f"{n}\told-{n}\tref-{n}-0\t1000\t0\t\n" for n in logins))
-        entries = {n: {"provider": p, "type": "oauth", "access": f"old-{n}", "refresh": f"ref-{n}-0", "expires": 1000, "note": "kept"} for n, p in oauth}
+        entries = {n: {"provider": p, "type": "oauth", "access": f"old-{n}", "refresh": f"ref-{n}-0", "expires": expires, "note": "kept"} for n, p in oauth}
+        entries.update({n: {"provider": p, "type": "api_key", "key": f"sk-{n}"} for n, p in keys})
+        for n, signed in acp:
+            entries[n] = {"provider": "antigravity-acp", "type": "acp"}
+            d = f"{self.root}/.local/share/omp/antigravity-acp/{n}"
+            os.makedirs(f"{d}/antigravity-cli")
+            if signed:
+                for path in (f"{d}/crest-login.json", f"{d}/antigravity-cli/antigravity-oauth-token"):
+                    with open(path, "w") as f:
+                        f.write('{"signed": true}')
         self.write("auth.json", json.dumps(entries))
         server = self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         server.plan, server.hits, server.seen, server.turns, server.guard = plan or {}, [], [], {}, threading.Lock()
@@ -107,7 +116,13 @@ class World:
             return "error"
         if reply.get("http_status") != 200:
             return f"{reply['http_status']}{' disabled' if reply.get('reason') == 'disabled' else ''}" if "http_status" in reply else "ok"
-        return f"{reply['login_id']}={reply['access']}"
+        return f"{reply['login_id']}={reply.get('access', '')}"
+
+    def error(self, **request):
+        out, _ = self.start(**request).communicate(timeout=30)
+        reply = json.loads(out)
+        assert not reply["ok"], reply
+        return reply["error"]
 
     def lean(self, provider="anthropic", **more):
         return self.done(self.start(op="token", provider=provider, **more))
@@ -290,9 +305,73 @@ def main():
           ["429 disabled", "429 disabled", "429 disabled", ["g1"]])
     check("on disk", [w.read("limits"), w.read("disabled").split("\t")[:2], w.read("refused").split("\t")[0]],
           ["google-antigravity:g1\t\t253402300799000\tdisabled\n", ["google-antigravity:g1", "invalid_grant"], "google-antigravity:g1"])
+    for request in ({"op": "enable", "provider": "google"}, {"op": "forget", "id": "google-antigravity:g1"}, {"op": "enable", "provider": "google"}):
+        if request["op"] == "forget":
+            w.op(**request)
+            continue
+        error = w.error(**request)
+        assert all(x in error for x in ("google-antigravity:g1", "Sign g1 in again", "remove g1")), error
+    check("still stopped", [w.lean("google-antigravity"), w.server.hits], ["429 disabled", ["g1"]])
+    entries = json.loads(w.read("auth.json"))
+    entries["g1"].update(access="signed-again", refresh="ref-g1-7", expires=FAR)
+    w.write("auth.json", json.dumps(entries))
+    check("signed in again is not enough", w.lean("google-antigravity"), "429 disabled")
     w.op(op="enable", provider="google")
-    check("only enable ends it", [w.lean("google-antigravity"), w.server.hits], ["g2=new-g2-1", ["g1", "g2"]])
-    passes("refused Google login: plain and narrowed requests get 'disabled' until enable google", w)
+    check("then enable ends it", [w.lean("google-antigravity"), w.server.hits], ["g1=signed-again", ["g1"]])
+    passes("refused Google login: enable google is refused until that login is signed in again", w)
+
+    w = world(oauth=[("g1", "google-antigravity"), ("g2", "google-antigravity")], plan={"g1": "refuse"})
+    check("refused", w.lean("google-antigravity"), "429 disabled")
+    assert "google-antigravity:g1" in w.error(op="enable", provider="google")
+    w.op(op="remove", name="g1")
+    check("removed is not enough", w.lean("google-antigravity"), "429 disabled")
+    w.op(op="enable", provider="google")
+    check("then enable ends it", [w.lean("google-antigravity"), w.server.hits], ["g2=new-g2-1", ["g1", "g2"]])
+    passes("refused Google login: removing it lets enable google end the hold", w)
+
+    missing = '{"error":{"code":"model_not_found"}}'
+    for provider in ("antigravity-acp", "google-antigravity", "google-gemini-cli"):
+        spec = {"acp": [("g1", True), ("g2", True)]} if provider == "antigravity-acp" else {"oauth": [("g1", provider), ("g2", provider)], "expires": FAR}
+        first = "g1=" if provider == "antigravity-acp" else "g1=old-g1"
+        second = first.replace("g1", "g2")
+        cool = {"op": "cool", "id": f"{provider}:g1", "cooldown_ms": 600000}
+
+        w = world(**spec)
+        w.op(**cool, status=429)
+        check("usage limit", w.lean(provider), second)
+        passes(f"{provider}: a usage limit moves to the next Google login", w)
+
+        w = world(keys=[("k1", "deepseek")], **spec)
+        w.op(**cool, status=402)
+        check("402", [w.lean(provider), w.lean(provider, only=f"{provider}:g2"), w.lean(provider, prefer="g2"), w.lean("deepseek")],
+              ["429 disabled", "429 disabled", "429 disabled", "k1="])
+        passes(f"{provider}: 402 stops Google, not another provider", w)
+
+        w = world(**spec)
+        w.op(**cool, model="m1", status=404, body=missing)
+        check("404", [w.lean(provider, model="m1"), w.lean(provider, model="m1", only=f"{provider}:g2"),
+                      w.lean(provider, model="m1", rotate_from="g1"), w.lean(provider, model="m2")], ["404", "404", "404", first])
+        passes(f"{provider}: model_not_found gives that model to no other Google login", w)
+
+        w = world(**spec)
+        check("rotate_from", w.lean(provider, rotate_from="g1"), first)
+        w.op(**cool, reason="disabled")
+        check("disabled", [w.lean(provider), w.lean(provider, only=f"{provider}:g2")], ["429 disabled", "429 disabled"])
+        passes(f"{provider}: rotate_from does not switch, a disabled hold stops all of it", w)
+
+    w = world(acp=[("g1", False), ("g2", True)])
+    check("signed out", [w.lean("antigravity-acp"), w.lean("antigravity-acp", only="antigravity-acp:g2")], ["404", "g2="])
+    passes("a signed-out Google login is not passed over unless the other is named", w)
+
+    w = world(keys=[("deepseek", "deepseek"), ("d2", "deepseek"), ("a1", "anthropic")])
+    for only in ("d2", "deepseek:d3", "anthropic:a1", "deepseek:d2,deepseek:typo", "typo,deepseek:d2", ","):
+        assert "names no login" in w.error(op="token", provider="deepseek", only=only), only
+    assert "names no login" in w.error(op="route", routes=[{"provider": "deepseek"}], only="d2")
+    check("named", [w.lean("deepseek", only="deepseek:d2"), w.lean("deepseek", only="deepseek")], ["d2=", "deepseek="])
+    w.op(op="cool", id="deepseek:deepseek", status=402, cooldown_ms=600000)
+    w.op(op="cool", id="deepseek", status=402, cooldown_ms=600000)
+    check("API keys fail over after 402", w.lean("deepseek"), "d2=")
+    passes("--only that names no login is an error; API keys are as before", w)
 
     w = world(logins=["a", "b"], plan={"a": "refuse"})
     check("falls through", [w.lean(), w.lean(), w.server.hits], ["b=new-b-1", "b=new-b-1", ["a", "b"]])

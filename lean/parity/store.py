@@ -113,12 +113,24 @@ def reply(out):
 def ask(side, rng, known, stats, log):
     request = token_of(rng, known)
     c_out, l_out = side.c(request), side.lean(request)
+    routes = request.get("routes") or [request]
+    providers = {r["provider"] for r in routes}
+    if seeds.unmatched(request.get("only", ""), {seeds.cid(p, n): p for n, p in known.items()}, providers):
+        assert not l_out["ok"] and "names no login" in l_out["error"], (request, c_out, l_out, log[-6:])
+        stats["ask unmatched only"] += 1
+        return
     if "no signed-in antigravity-acp account" in c_out.get("error", ""):
         assert l_out.get("reason") == "not_signed_in", (request, c_out, l_out, log[-6:])
         stats["ask unsigned"] += 1
         return
     c, l = reply(c_out), reply(l_out)
     bare = request.get("only", "") in known.values() and ":" not in request.get("only", "")
+    missed = {x.split("\t")[1] for x in state(side.root, "unavailable").split("\n") if x and seeds.google(x.split("\t")[0])}
+    stopped = any(r.get("model", "") in missed for r in routes if r["provider"] == ACP)
+    turn = ACP in providers and (stopped or known.get(request.get("rotate_from", "")) == ACP)
+    if c != l and turn and not (l_out.get("provider") == ACP and l_out.get("model") in missed):
+        stats["ask google turn"] += 1
+        return
     if c != l and not bare:
         raise AssertionError((request, "C", c, "Lean", l, log[-6:]))
     stats[f"ask {c.get('http_status')}{' disabled' if c.get('reason') == 'disabled' else ''}"] += 1
@@ -144,7 +156,7 @@ def step(rng, known, root, logins, keys):
     ms = rng.choice([5, 10, 60, 600, 1440]) * 60000
     if op == "cool":
         status = rng.choice([429, 429, 402, 500])
-        if status != 500 and collides(root, rid, model, False):
+        if status == 402 and seeds.google(rid) or status != 500 and collides(root, rid, model, False):
             return None
         return {"op": "cool", "id": target, "model": model, "status": status, "cooldown_ms": ms}
     if op == "disable":

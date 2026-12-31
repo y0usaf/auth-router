@@ -62,6 +62,7 @@ inductive Output
   | renewFailed (tag : Nat) (id : String)
   | signInAgain (id : String)
   | denied
+  | stillRefused (id : String)
   deriving Repr, DecidableEq
 
 def holdOf (id model : String) (ends : Int) (kind : HoldKind) : Hold :=
@@ -99,6 +100,8 @@ def limitEnd (now : Int) (reset : Option Int) (cooldown : Int) : Int :=
 
 def limitKind (now : Int) (reset : Option Int) : HoldKind :=
   if (reset.filter fun t => decide (t > now)).isSome then .reset else .cool
+
+def refusedGoogle (s : State) : Option String := s.refused.find? googleId
 
 def forgetId (s : State) (now : Int) (id : String) : State :=
   { s with
@@ -162,7 +165,9 @@ def run1 (s : State) (who : Caller) (now : Int) : Cmd → State × List Output
   | .ask tag req at_ => settle (lookAt who at_ now) now none s { tag, req }
   | .limit id model status reset cooldown =>
     if inRange cooldown && (status == 429 || status == 402) then
-      (holding s now (holdOf (resolve s.pool id) model (limitEnd now reset cooldown) (limitKind now reset)), [])
+      let login := resolve s.pool id
+      let kind := if status == 402 && googleId login then .disabled else limitKind now reset
+      (holding s now (holdOf login model (limitEnd now reset cooldown) kind), [])
     else (s, [])
   | .disable id model cooldown =>
     if inRange cooldown && decide (0 < cooldown) then
@@ -175,8 +180,11 @@ def run1 (s : State) (who : Caller) (now : Int) : Cmd → State × List Output
   | .noModel id model =>
     if model == "" || s.missing.contains ⟨resolve s.pool id, model⟩ then (s, [])
     else ({ s with missing := ⟨resolve s.pool id, model⟩ :: s.missing }, [])
-  | .forget id => (forgetId s now id, [])
-  | .enableGoogle => ({ s with holds := enable s.holds now }, [])
+  | .forget id => ({ forgetId s now id with refused := s.refused }, [])
+  | .enableGoogle =>
+    match refusedGoogle s with
+    | some id => (s, [.stillRefused id])
+    | none => ({ s with holds := enable s.holds now }, [])
   | .save c =>
     let t := forgetId s now c.id
     ({ t with pool := upsert s.pool { c with gen := s.nextGen }, nextGen := s.nextGen + 1 }, [])

@@ -7,18 +7,20 @@ structure Serves (w : World) (now : Int) (req : Req) (c : Cand) : Prop where
   notExcluded : excluded req c.route = false
   stored : c.cred ∈ w.pool
   provider : c.cred.provider = c.route.provider
-  admitted : admits req.only c.cred = true
+  admitted : admits w req.only c.cred = true
   google : google c.route.provider = true → googleOff w = none
   ready : loginState w now c.route.model c.cred = .ready
+  turn : inTurn w now req c = true
 
 theorem ready_usable {w now model c} (h : loginState w now model c = .ready) :
-    c.signed = true ∧ c.id ∉ w.refused ∧ lacks w c.id model = false ∧
+    c.signed = true ∧ c.id ∉ w.refused ∧ lacks w c model = false ∧
       ¬ holdEnd w.holds c.id model now > now := by
   unfold loginState at h
   repeat' split at h
   all_goals simp_all
 
-theorem readyCands_serves {w now req c} (h : c ∈ readyCands w now req) : Serves w now req c := by
+theorem picks_serves {w now req c} (h : c ∈ picks w now req) : Serves w now req c := by
+  obtain ⟨h, turn⟩ := List.mem_filter.mp h
   simp only [readyCands, List.mem_filter, beq_iff_eq] at h
   obtain ⟨h, ready⟩ := h
   simp only [cands, openRoutes, List.mem_flatMap, List.mem_filter, Bool.not_eq_true'] at h
@@ -28,7 +30,7 @@ theorem readyCands_serves {w now req c} (h : c ∈ readyCands w now req) : Serve
   · rename_i notShut
     simp only [routeCands, List.mem_map, List.mem_filter, Bool.and_eq_true, beq_iff_eq] at h
     obtain ⟨x, ⟨mem, ⟨prov, _⟩, adm⟩, rfl⟩ := h
-    refine ⟨asked, open_, List.fst_mem_of_mem_zipIdx mem, prov, adm, fun google => ?_, ready⟩
+    refine ⟨asked, open_, List.fst_mem_of_mem_zipIdx mem, prov, adm, fun google => ?_, ready, turn⟩
     have google : AuthRouter.google r.provider = true := google
     simpa [shut, google] using notShut
 
@@ -107,13 +109,18 @@ theorem best_least {req l c} (h : best req l = some c) : ∀ d ∈ l, before req
     simp only [best, Option.some.injEq] at h
     exact fun d mem => h ▸ foldl_least req xs x d mem
 
+theorem serves_picks {w now req c} (h : Serves w now req c) :
+    ∃ pos, (⟨c.route, c.cred, pos⟩ : Cand) ∈ picks w now req := by
+  obtain ⟨pos, mem⟩ := serves_readyCands h
+  exact ⟨pos, List.mem_filter.mpr ⟨mem, h.turn⟩⟩
+
 theorem refusal_not_give {w req c f p n} : refusal w req ≠ .give c f p n := by
   unfold refusal
   repeat' split
   all_goals simp
 
 theorem choose_give {w now req c f p n} (h : choose w now req = .give c f p n) :
-    best req (readyCands w now req) = some c := by
+    best req (picks w now req) = some c := by
   unfold choose at h
   split at h
   · rename_i d found
@@ -125,20 +132,20 @@ theorem choose_give {w now req c f p n} (h : choose w now req = .give c f p n) :
 
 theorem choose_serves {w now req c f p n} (h : choose w now req = .give c f p n) :
     Serves w now req c :=
-  readyCands_serves (best_mem (choose_give h))
+  picks_serves (best_mem (choose_give h))
 
 theorem choose_first {w now req c f p n} (h : choose w now req = .give c f p n) :
-    ∀ d ∈ readyCands w now req, before req d c = false :=
+    ∀ d ∈ picks w now req, before req d c = false :=
   best_least (choose_give h)
 
 theorem serves_gives {w now req c} (h : Serves w now req c) :
     ∃ d f p n, choose w now req = .give d f p n := by
-  obtain ⟨pos, mem⟩ := serves_readyCands h
+  obtain ⟨pos, mem⟩ := serves_picks h
   unfold choose
   split
   · exact ⟨_, _, _, _, rfl⟩
   · rename_i none_
-    cases list : readyCands w now req with
+    cases list : picks w now req with
     | nil => simp [list] at mem
     | cons x xs => simp [list, best] at none_
 
@@ -198,7 +205,10 @@ theorem ordered_moves_on_only_when_spent {w now req c f p n}
     (isList : ordered req.only = true) (h : answer w now req = .give c f p n) :
     ∃ pre id post, order req.only = pre ++ id :: post ∧
       Serves w now { req with only := id } c ∧ ∀ j ∈ pre, Spent w now req j := by
-  simp only [answer, isList, ↓reduceIte] at h
+  unfold answer at h
+  split at h
+  · simp at h
+  simp only [isList, ↓reduceIte] at h
   obtain ⟨pre, id, post, eq, ⟨_, _, _, give⟩, spent⟩ := walk_give _ _ _ h
   exact ⟨pre, id, post, eq, choose_serves give, spent⟩
 
@@ -208,7 +218,10 @@ theorem answer_serves {w now req c f p n} (h : answer w now req = .give c f p n)
   by_cases isList : ordered req.only = true
   · obtain ⟨pre, id, post, eq, serves, _⟩ := ordered_moves_on_only_when_spent isList h
     exact ⟨id, serves, by simp [isList, eq]⟩
-  · simp only [answer, isList, Bool.false_eq_true, ↓reduceIte] at h
+  · unfold answer at h
+    split at h
+    · simp at h
+    simp only [isList, Bool.false_eq_true, ↓reduceIte] at h
     exact ⟨req.only, choose_serves h, by simp [isList]⟩
 
 theorem foldl_max_ge (p : Hold → Bool) : ∀ (l : List Hold) (m : Int),
@@ -237,7 +250,7 @@ theorem serves_not_held {w now req c} (serves : Serves w now req c) :
   exact Int.lt_of_lt_of_le later this
 
 theorem serves_not_refused {w now req c} (serves : Serves w now req c) :
-    c.cred.id ∉ w.refused ∧ c.cred.signed = true ∧ lacks w c.cred.id c.route.model = false :=
+    c.cred.id ∉ w.refused ∧ c.cred.signed = true ∧ lacks w c.cred c.route.model = false :=
   have := ready_usable serves.ready
   ⟨this.2.1, this.1, this.2.2.1⟩
 
@@ -249,27 +262,60 @@ theorem serves_not_google {w now req c} (serves : Serves w now req c)
   simp only [googleOff, Option.map_eq_none_iff, List.find?_eq_none] at open_
   exact open_ h mem lasting
 
-theorem serves_only {w now req c} (serves : Serves w now req c)
-    (some_ : req.only ≠ "") (same : narrows req.only c.cred.provider = true) :
-    c.cred.id = req.only := by
-  have := serves.admitted
-  simp_all [admits]
+theorem serves_only {w now req c} (serves : Serves w now req c) (some_ : req.only ≠ "")
+    (same : ∃ x ∈ w.pool, x.id = req.only ∧ x.provider = c.cred.provider) : c.cred.id = req.only := by
+  have admitted := serves.admitted
+  have named : (w.pool.any fun x => x.id == req.only && x.provider == c.cred.provider) = true := by
+    simpa using same
+  simpa [admits, some_, named] using admitted
 
-theorem only_never_another {w now req c f p n} (h : answer w now req = .give c f p n)
-    (single : ordered req.only = false) (some_ : req.only ≠ "")
-    (same : narrows req.only c.cred.provider = true) : c.cred.id = req.only := by
+theorem unmatched_only_is_an_error {w now req id} (asked : id ∈ wanted req.only)
+    (unknown : names w req id = false) : ∃ name, answer w now req = .unknownOnly name := by
+  have found : ∃ name, unmatched w req = some name := by
+    unfold unmatched
+    split
+    · exact ⟨_, rfl⟩
+    · cases first : (wanted req.only).find? fun id => !names w req id with
+      | none => exact absurd (List.find?_eq_none.mp first id asked) (by simp [unknown])
+      | some name => exact ⟨name, rfl⟩
+  obtain ⟨name, found⟩ := found
+  exact ⟨name, by simp [answer, found]⟩
+
+theorem given_only_is_matched {w now req c f p n} (h : answer w now req = .give c f p n)
+    (some_ : req.only ≠ "") : wanted req.only ≠ [] ∧ ∀ id ∈ wanted req.only, names w req id = true := by
+  have matched : unmatched w req = none := by
+    unfold answer at h
+    split at h
+    · simp at h
+    · assumption
+  unfold unmatched at matched
+  split at matched
+  · simp at matched
+  · rename_i notEmpty
+    refine ⟨by simpa [some_] using notEmpty, fun id mem => ?_⟩
+    simpa using List.find?_eq_none.mp matched id mem
+
+theorem one_provider_only_never_gives_another_login {w now req c f p n} {provider : String}
+    (one : ∀ r ∈ req.routes, r.provider = provider) (some_ : req.only ≠ "")
+    (h : answer w now req = .give c f p n) : c.cred.id ∈ wanted req.only := by
   obtain ⟨only, serves, eq⟩ := answer_serves h
-  simp only [single, Bool.false_eq_true, ↓reduceIte] at eq
-  subst eq
-  exact serves_only serves some_ same
-
-theorem ordered_never_another {w now req c f p n} (h : answer w now req = .give c f p n)
-    (isList : ordered req.only = true)
-    (same : ∀ id ∈ order req.only, id ≠ "" ∧ narrows id c.cred.provider = true) :
-    c.cred.id ∈ order req.only := by
-  obtain ⟨only, serves, mem⟩ := answer_serves h
-  simp only [isList, ↓reduceIte] at mem
-  exact serves_only serves (same _ mem).1 (same _ mem).2 ▸ mem
+  have mem : only ∈ wanted req.only ∧ only ≠ "" := by
+    unfold wanted
+    by_cases isList : ordered req.only = true
+    · simp only [isList, ↓reduceIte] at eq
+      refine ⟨by simpa [some_, isList] using eq, ?_⟩
+      simpa [order] using (List.mem_filter.mp eq).2
+    · simp only [isList, Bool.false_eq_true, ↓reduceIte] at eq
+      subst eq
+      exact ⟨by simp [some_, isList], some_⟩
+  have named := (given_only_is_matched h some_).2 only mem.1
+  simp only [names, List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at named
+  obtain ⟨x, inPool, sameId, r, asked, sameProvider⟩ := named
+  have same : x.provider = c.cred.provider := by
+    rw [← sameProvider, one r asked, serves.provider]
+    exact (one c.route serves.asked).symm
+  have := serves_only serves mem.2 ⟨x, inPool, sameId, same⟩
+  exact this.symm ▸ mem.1
 
 theorem settle_world (look now fresh s a) : (settle look now fresh s a).1.toWorld = s.toWorld := by
   unfold settle
@@ -471,22 +517,34 @@ theorem google_stays_off_forever : ∀ (events : List (Int × Event)) (s : State
     exact ih _ (google_stays_off off (notEnable x List.mem_cons_self))
       fun y mem => notEnable y (List.mem_cons_of_mem _ mem)
 
-theorem enable_google_ends_it (s now) :
+theorem enable_google_ends_it (s now) (none_ : ∀ id ∈ s.refused, googleId id = false) :
     ¬ GoogleOff (step s now (.call .full .enableGoogle)).1 := by
-  simp only [GoogleOff, step, allowed, ↓reduceIte, run1, enable, not_exists, not_and, Bool.not_eq_true]
+  have free : refusedGoogle s = none := by
+    simpa [refusedGoogle, List.find?_eq_none] using none_
+  simp only [GoogleOff, step, allowed, ↓reduceIte, run1, free, enable, not_exists, not_and, Bool.not_eq_true]
   intro h mem
   split at mem
   · simp only [List.mem_filter, Bool.and_eq_true, Bool.not_eq_true'] at mem
     exact mem.2.1
-  · rename_i none_
-    simp only [List.any_eq_true, not_exists, not_and, Bool.not_eq_true] at none_
-    exact none_ h mem
+  · rename_i off
+    simp only [List.any_eq_true, not_exists, not_and, Bool.not_eq_true] at off
+    exact off h mem
+
+theorem enable_google_waits_for_a_refused_login {s : State} {now id} (refused : id ∈ s.refused)
+    (isGoogle : googleId id = true) : ∃ named ∈ s.refused, googleId named = true ∧
+      step s now (.call .full .enableGoogle) = (s, [.stillRefused named]) := by
+  cases first : s.refused.find? googleId with
+  | none => exact absurd isGoogle (List.find?_eq_none.mp first id refused)
+  | some named =>
+    refine ⟨named, List.mem_of_find?_eq_some first, List.find?_some first, ?_⟩
+    simp [step, allowed, run1, refusedGoogle, first]
 
 theorem no_google_while_off {s now e t c f p n} (off : GoogleOff s)
     (h : Output.reply t (.give c f p n) ∈ (step s now e).2) : google c.cred.provider = false := by
   by_cases enable_ : e = .call .full .enableGoogle
   · subst enable_
-    simp [step, allowed, run1] at h
+    simp only [step, allowed, ↓reduceIte, run1] at h
+    split at h <;> simp at h
   · have ⟨_, serves⟩ := every_login_handed_out_is_ready h
     exact serves_not_google serves (google_stays_off off enable_)
 
@@ -536,21 +594,6 @@ theorem refused_google_login_shuts_google {s now id gen}
     rw [settleAll_world]
     exact off
 
-theorem refused_google_login_answers_with_no_google_login {s now id gen t c f p n}
-    (known : s.renewing.contains (id, gen) = true) (isGoogle : googleId id = true)
-    (h : Output.reply t (.give c f p n) ∈ (step s now (.renewed id gen .refused)).2) :
-    google c.cred.provider = false :=
-  no_google_in_a_step_that_leaves_it_off (refused_google_login_shuts_google known isGoogle) h
-
-theorem refused_google_login_never_leads_to_another {s now id gen later e t c f p n} {events : List (Int × Event)}
-    (known : s.renewing.contains (id, gen) = true) (isGoogle : googleId id = true)
-    (notEnabled : ∀ x ∈ events, x.2 ≠ .call .full .enableGoogle)
-    (h : Output.reply t (.give c f p n) ∈
-      (step (run (step s now (.renewed id gen .refused)).1 events) later e).2) :
-    google c.cred.provider = false :=
-  no_google_while_off
-    (google_stays_off_forever events _ (refused_google_login_shuts_google known isGoogle) notEnabled) h
-
 theorem organisation_refusal_of_google_shuts_google {s now who id cooldown}
     (fits : inRange cooldown = true) (isGoogle : googleId (resolve s.pool id) = true) :
     GoogleOff (step s now (.call who (.orgRefused id cooldown))).1 := by
@@ -574,17 +617,21 @@ theorem choose_google_off {w now req} (off : ∃ h ∈ w.holds, h.lasting = true
     obtain ⟨r, mem⟩ := List.exists_mem_of_ne_nil _ someRoute
     exact List.any_eq_true.mpr ⟨r, mem, onlyGoogle r mem⟩
   refine ⟨held, ?_⟩
-  simp [choose, readyCands, waits, none_, best, refusal, anyGoogle, found]
+  simp [choose, picks, offered, readyCands, waits, none_, best, refusal, anyGoogle, found]
 
 theorem google_off_answers_disabled {w now req} (off : ∃ h ∈ w.holds, h.lasting = true)
     (onlyGoogle : ∀ r ∈ openRoutes req, google r.provider = true) (someRoute : openRoutes req ≠ [])
-    (named : ordered req.only = true → order req.only ≠ []) :
+    (matched : unmatched w req = none) :
     ∃ held retry primary, answer w now req = .disabled held retry primary := by
-  unfold answer
+  simp only [answer, matched]
   split
   · rename_i isList
     cases list : order req.only with
-    | nil => exact absurd list (named isList)
+    | nil =>
+      have some_ : req.only ≠ "" := fun empty => by
+        rw [empty] at isList
+        exact absurd isList (by decide)
+      simp [unmatched, wanted, some_, isList, list] at matched
     | cons id rest =>
       obtain ⟨held, eq⟩ := choose_google_off (now := now) (req := { req with only := id }) off onlyGoogle someRoute
       exact ⟨held, maxCooldownMs, 0, by simp [walk, eq]⟩
@@ -663,21 +710,24 @@ theorem longer_hold_wins {holds now new x id model} (mem : x ∈ holds)
     Int.le_trans later (most y yMem (by simp [onY, yLive]))⟩
 
 theorem usage_limit_while_disabled_is_kept {s now who id model status reset cooldown x}
-    (fits : inRange cooldown = true) (usage : status = 429 ∨ status = 402)
+    (fits : inRange cooldown = true)
+    (usage : status = 429 ∨ (status = 402 ∧ googleId (resolve s.pool id) = false))
     (mem : x ∈ s.holds) (disabled : x.kind = .disabled) (live : x.ends > now) :
     let after := (step s now (.call who (.limit id model status reset cooldown))).1.holds
     x ∈ after ∧ ∃ y ∈ after, y.id = resolve s.pool id ∧ y.model = model ∧ y.kind ≠ .disabled ∧
       limitEnd now reset cooldown ≤ y.ends := by
   have ok : allowed who (.limit id model status reset cooldown) = true := by cases who <;> rfl
   have counted : (inRange cooldown && (status == 429 || status == 402)) = true := by
-    rcases usage with rfl | rfl <;> simp [fits]
+    rcases usage with rfl | ⟨rfl, _⟩ <;> simp [fits]
+  have noPayment : (status == 402 && googleId (resolve s.pool id)) = false := by
+    rcases usage with rfl | ⟨_, other⟩ <;> simp [*]
   have notDisabled : limitKind now reset ≠ .disabled := by
     unfold limitKind
     split <;> simp
   have new : holdOf (resolve s.pool id) model (limitEnd now reset cooldown) (limitKind now reset) =
       ⟨resolve s.pool id, model, limitEnd now reset cooldown, limitKind now reset⟩ := by
     simp [holdOf, notDisabled]
-  simp only [step, ok, ↓reduceIte, run1, counted, holding, new]
+  simp only [step, ok, ↓reduceIte, run1, counted, noPayment, Bool.false_eq_true, holding, new]
   obtain ⟨oldKept, y, yMem, slot, later⟩ :=
     limit_and_disabled_hold_are_both_kept
       (new := ⟨resolve s.pool id, model, limitEnd now reset cooldown, limitKind now reset⟩)
@@ -858,6 +908,7 @@ def refuse (s : State) (id : String) : World := { s.toWorld with refused := id :
 theorem invalid_grant_falls_through {s now id gen a c}
     (known : s.renewing.contains (id, gen) = true) (cur : current s id gen = true)
     (mem : a ∈ s.pending) (waits : a.waits = id) (single : ordered a.req.only = false)
+    (matched : unmatched s.toWorld a.req = none)
     (notGoogle : googleId id = false) (other : Serves (refuse s id) now a.req c) :
     let after := step s now (.renewed id gen .refused)
     id ∈ after.1.refused ∧
@@ -880,7 +931,8 @@ theorem invalid_grant_falls_through {s now id gen a c}
     exact List.mem_cons_self
   · obtain ⟨d, f, p, n, give⟩ := serves_gives other
     have given : answer (refuse s id) now a.req = .give d f p n := by
-      simp [answer, single, give]
+      have same : unmatched (refuse s id) a.req = none := matched
+      simp [answer, same, single, give]
     have different : d.cred.id ≠ id := fun same =>
       (serves_not_refused (choose_serves give)).1 (by simp [refuse, same])
     refine ⟨d, f, p, n, different, ?_⟩
@@ -919,5 +971,259 @@ theorem invalid_grant_never_errors {s now id gen t i} :
 theorem invalid_grant_is_classified (error_ staleAt) (h : error_ = "invalid_grant") :
     classify 400 error_ false staleAt = .refused := by
   simp [classify, h]
+
+def trouble (s : State) : Event → Option (String × String)
+  | .call _ (.limit id _ status _ cooldown) =>
+    if status = 402 ∧ inRange cooldown = true then some (resolve s.pool id, "") else none
+  | .call _ (.disable id _ cooldown) =>
+    if inRange cooldown = true ∧ 0 < cooldown then some (resolve s.pool id, "") else none
+  | .call _ (.orgRefused id cooldown) => if inRange cooldown = true then some (resolve s.pool id, "") else none
+  | .call _ (.noModel id model) => if model = "" then none else some (resolve s.pool id, model)
+  | .renewed id gen .refused => if s.renewing.contains (id, gen) then some (id, "") else none
+  | _ => none
+
+def lifts (model : String) : Event → Bool
+  | .call .full .enableGoogle => model == ""
+  | .call .full (.forget _) | .call .full (.save _) | .call .full (.remove _) => model != ""
+  | _ => false
+
+def Stopped (s : State) (model : String) : Prop :=
+  if model = "" then GoogleOff s else ∃ m ∈ s.missing, googleId m.id = true ∧ m.model = model
+
+theorem trouble_stops {s now e id model} (bad : trouble s e = some (id, model))
+    (isGoogle : googleId id = true) : Stopped (step s now e).1 model := by
+  cases e with
+  | call who cmd =>
+    cases cmd with
+    | limit login named status reset cooldown =>
+      simp only [trouble, Option.ite_none_right_eq_some, Option.some.injEq, Prod.mk.injEq] at bad
+      obtain ⟨⟨rfl, fits⟩, rfl, rfl⟩ := bad
+      have ok : allowed who (.limit login named 402 reset cooldown) = true := by cases who <;> rfl
+      simp only [Stopped, ↓reduceIte, step, ok, run1, fits, isGoogle, beq_self_eq_true, Bool.or_true,
+        Bool.and_self, holding]
+      have lasts : holdOf (resolve s.pool login) named (limitEnd now reset cooldown) .disabled =
+          holdOf (resolve s.pool login) "" (limitEnd now reset cooldown) .disabled := by
+        simp [holdOf, isGoogle]
+      rw [lasts]
+      exact record_disabled_google_is_lasting isGoogle
+    | disable login named cooldown =>
+      simp only [trouble, Option.ite_none_right_eq_some, Option.some.injEq, Prod.mk.injEq] at bad
+      obtain ⟨⟨fits, positive⟩, rfl, rfl⟩ := bad
+      have ok : allowed who (.disable login named cooldown) = true := by cases who <;> rfl
+      simp only [Stopped, ↓reduceIte, step, ok, run1, fits, positive, decide_true, Bool.and_self, holding]
+      have lasts : holdOf (resolve s.pool login) named (now + cooldown) .disabled =
+          holdOf (resolve s.pool login) "" (now + cooldown) .disabled := by
+        simp [holdOf, isGoogle]
+      rw [lasts]
+      exact record_disabled_google_is_lasting isGoogle
+    | orgRefused login cooldown =>
+      simp only [trouble, Option.ite_none_right_eq_some, Option.some.injEq, Prod.mk.injEq] at bad
+      obtain ⟨fits, rfl, rfl⟩ := bad
+      simp only [Stopped, ↓reduceIte]
+      exact organisation_refusal_of_google_shuts_google fits isGoogle
+    | noModel login named =>
+      simp only [trouble, Option.ite_none_left_eq_some, Option.some.injEq, Prod.mk.injEq] at bad
+      obtain ⟨some_, rfl, rfl⟩ := bad
+      have ok : allowed who (.noModel login named) = true := by cases who <;> rfl
+      simp only [Stopped, some_, ↓reduceIte, step, ok, run1]
+      split
+      · rename_i known
+        simp only [Bool.or_eq_true, beq_iff_eq, some_, false_or, List.contains_iff_mem] at known
+        exact ⟨_, known, isGoogle, rfl⟩
+      · exact ⟨_, List.mem_cons_self, isGoogle, rfl⟩
+    | _ => simp [trouble] at bad
+  | renewed login gen result =>
+    cases result with
+    | refused =>
+      simp only [trouble, Option.ite_none_right_eq_some, Option.some.injEq, Prod.mk.injEq] at bad
+      obtain ⟨known, rfl, rfl⟩ := bad
+      simp only [Stopped, ↓reduceIte]
+      exact refused_google_login_shuts_google known isGoogle
+    | _ => simp [trouble] at bad
+
+theorem step_keeps_missing {s : State} {now e model m} (other : lifts model e = false) (some_ : model ≠ "")
+    (mem : m ∈ s.missing) : m ∈ (step s now e).1.missing := by
+  cases e with
+  | call who cmd =>
+    by_cases ok : allowed who cmd = true
+    · simp only [step, ok, ↓reduceIte]
+      cases cmd with
+      | ask tag req at_ =>
+        simp only [run1]
+        rw [settle_world]
+        exact mem
+      | forget id => cases who <;> simp [allowed, lifts, some_] at ok other
+      | save c => cases who <;> simp [allowed, lifts, some_] at ok other
+      | remove name => cases who <;> simp [allowed, lifts, some_] at ok other
+      | enableGoogle => simp only [run1]; split <;> exact mem
+      | noModel id named =>
+        simp only [run1]
+        split
+        · exact mem
+        · exact List.mem_cons_of_mem _ mem
+      | reorder names => exact mem
+      | rotate provider => exact mem
+      | _ =>
+        all_goals
+          simp only [run1]
+          split <;> exact mem
+    · simp only [step, ok, Bool.false_eq_true, ↓reduceIte]
+      exact mem
+  | renewed id gen result =>
+    have kept : (shutIfGoogle (closed s id) now id result).missing = s.missing := by
+      unfold shutIfGoogle
+      split <;> rfl
+    by_cases known : s.renewing.contains (id, gen) = true
+    · simp only [step, known, ↓reduceIte, finish]
+      split
+      · cases result <;> (try simp only [settleAll_world]) <;> (rw [kept]; exact mem)
+      · rw [settleAll_world, kept]
+        exact mem
+    · simp only [step, known, Bool.false_eq_true, ↓reduceIte]
+      exact mem
+
+theorem stopped_step {s : State} {now e model} (stopped : Stopped s model) (other : lifts model e = false) :
+    Stopped (step s now e).1 model := by
+  unfold Stopped at stopped ⊢
+  split
+  · rename_i all
+    rw [ite_eq_left all] at stopped
+    refine google_stays_off stopped fun enable_ => ?_
+    subst enable_
+    simp [lifts, all] at other
+  · rename_i some_
+    rw [ite_eq_right some_] at stopped
+    obtain ⟨m, mem, rest⟩ := stopped
+    exact ⟨m, step_keeps_missing other some_ mem, rest⟩
+
+theorem stopped_run {model} : ∀ (events : List (Int × Event)) (s : State), Stopped s model →
+    (∀ x ∈ events, lifts model x.2 = false) → Stopped (run s events) model := by
+  intro events
+  induction events with
+  | nil => exact fun _ stopped _ => stopped
+  | cons x rest ih =>
+    intro s stopped other
+    exact ih _ (stopped_step stopped (other x List.mem_cons_self))
+      fun y mem => other y (List.mem_cons_of_mem _ mem)
+
+theorem another_google_login_only_after_a_usage_limit {s : State} {now later bad e id model t c f p n}
+    {events : List (Int × Event)} (failed : trouble s bad = some (id, model)) (isGoogle : googleId id = true)
+    (notLifted : ∀ x ∈ events, lifts model x.2 = false)
+    (h : Output.reply t (.give c f p n) ∈ (step (run (step s now bad).1 events) later e).2)
+    (givesGoogle : google c.cred.provider = true) : model ≠ "" ∧ c.route.model ≠ model := by
+  have before_ := stopped_run events _ (trouble_stops (now := now) failed isGoogle) notLifted
+  have other : lifts model e = false := by
+    refine Bool.eq_false_iff.mpr fun lifting => ?_
+    cases e with
+    | renewed => simp [lifts] at lifting
+    | call who cmd =>
+      cases who <;> cases cmd <;> simp [lifts] at lifting
+      all_goals
+        simp only [step, allowed, ↓reduceIte, run1] at h
+        try split at h
+        all_goals simp at h
+  have after := stopped_step (now := later) before_ other
+  have ⟨_, serves⟩ := every_login_handed_out_is_ready h
+  unfold Stopped at after
+  split at after
+  · rw [serves_not_google serves after] at givesGoogle
+    simp at givesGoogle
+  · rename_i some_
+    obtain ⟨m, mem, missGoogle, same⟩ := after
+    refine ⟨some_, fun asked => ?_⟩
+    have lacking := (serves_not_refused serves).2.2
+    simp only [lacks, asked, Bool.and_eq_false_iff, bne_eq_false_iff_eq, some_, false_or,
+      List.any_eq_false] at lacking
+    exact lacking m mem (by simp [same, givesGoogle, missGoogle])
+
+theorem google_login_ahead_is_at_its_usage_limit {s now e t c f p n}
+    (h : Output.reply t (.give c f p n) ∈ (step s now e).2) (givesGoogle : google c.route.provider = true) :
+    let w := (step s now e).1.toWorld
+    ∃ req, Serves w (lookTime e now) req c ∧
+      ∀ d ∈ listed w req, google d.route.provider = true → ahead w req d c.cred.id = true →
+        ∃ hold ∈ w.holds, hold.kind ≠ .disabled ∧ applies d.cred.id d.route.model hold = true ∧
+          lookTime e now < hold.ends := by
+  intro w
+  obtain ⟨req, serves⟩ := every_login_handed_out_is_ready h
+  refine ⟨req, serves, fun d mem isGoogle first => ?_⟩
+  have turn := serves.turn
+  simp only [inTurn, givesGoogle, Bool.not_true, Bool.false_or, List.all_eq_true] at turn
+  have spent : limited w (lookTime e now) d = true := by
+    have := turn d mem
+    have first : ahead (step s now e).1.toWorld req d c.cred.id = true := first
+    simpa only [isGoogle, first, Bool.not_true, Bool.false_or] using this
+  simp only [limited, Bool.and_eq_true, List.any_eq_true, bne_iff_ne, decide_eq_true_eq] at spent
+  obtain ⟨_, hold, held, ⟨usage, onIt⟩, live⟩ := spent
+  exact ⟨hold, held, usage, onIt, live⟩
+
+theorem other_providers_skip_the_google_rules {w now req} {c : Cand} (asked : c.route ∈ req.routes)
+    (notExcluded : excluded req c.route = false) (stored : c.cred ∈ w.pool)
+    (provider : c.cred.provider = c.route.provider) (admitted : admits w req.only c.cred = true)
+    (ready : loginState w now c.route.model c.cred = .ready) (other : google c.route.provider = false) :
+    ∃ d f p n, choose w now req = .give d f p n :=
+  serves_gives (c := c) ⟨asked, notExcluded, stored, provider, admitted,
+    fun isGoogle => by simp [other] at isGoogle, ready, by simp [inTurn, other]⟩
+
+theorem refusal_stays {s : State} {now e id} (refused : id ∈ s.refused)
+    (notSigned : ∀ c, e = .call .full (.save c) → c.id ≠ id) (notRemoved : ∀ name, e ≠ .call .full (.remove name)) :
+    id ∈ (step s now e).1.refused := by
+  cases e with
+  | call who cmd =>
+    by_cases ok : allowed who cmd = true
+    · simp only [step, ok, ↓reduceIte]
+      cases cmd with
+      | ask tag req at_ =>
+        simp only [run1]
+        rw [settle_world]
+        exact refused
+      | save c =>
+        cases who
+        · have other : id ≠ c.id := fun same => notSigned c rfl same.symm
+          simp [run1, forgetId, List.mem_filter, refused, other]
+        · simp [allowed] at ok
+      | remove name => cases who <;> simp [allowed] at ok notRemoved
+      | forget login => exact refused
+      | enableGoogle => simp only [run1]; split <;> exact refused
+      | reorder names => exact refused
+      | rotate provider => exact refused
+      | _ =>
+        all_goals
+          simp only [run1]
+          split <;> exact refused
+    · simp only [step, ok, Bool.false_eq_true, ↓reduceIte]
+      exact refused
+  | renewed login gen result =>
+    have kept : (shutIfGoogle (closed s login) now login result).refused = s.refused := by
+      unfold shutIfGoogle
+      split <;> rfl
+    by_cases known : s.renewing.contains (login, gen) = true
+    · simp only [step, known, ↓reduceIte, finish]
+      split
+      · cases result with
+        | renewed staleAt => simp only [settleAll_world]; rw [kept]; exact refused
+        | refused => simp only [settleAll_world]; rw [kept]; exact List.mem_cons_of_mem _ refused
+        | failed => rw [kept]; exact refused
+      · rw [settleAll_world, kept]
+        exact refused
+    · simp only [step, known, Bool.false_eq_true, ↓reduceIte]
+      exact refused
+
+theorem refused_google_login_keeps_google_off {id} (isGoogle : googleId id = true) :
+    ∀ (events : List (Int × Event)) (s : State), GoogleOff s → id ∈ s.refused →
+    (∀ x ∈ events, (∀ c, x.2 = .call .full (.save c) → c.id ≠ id) ∧ ∀ name, x.2 ≠ .call .full (.remove name)) →
+    GoogleOff (run s events) ∧ id ∈ (run s events).refused := by
+  intro events
+  induction events with
+  | nil => exact fun _ off refused _ => ⟨off, refused⟩
+  | cons x rest ih =>
+    intro s off refused kept
+    have here := kept x List.mem_cons_self
+    have off' : GoogleOff (step s x.1 x.2).1 := by
+      by_cases enable_ : x.2 = .call .full .enableGoogle
+      · obtain ⟨_, _, _, waits⟩ := enable_google_waits_for_a_refused_login (now := x.1) refused isGoogle
+        rw [enable_, waits]
+        exact off
+      · exact google_stays_off off enable_
+    exact ih _ off' (refusal_stays refused here.1 here.2) fun y mem => kept y (List.mem_cons_of_mem _ mem)
 
 end AuthRouter

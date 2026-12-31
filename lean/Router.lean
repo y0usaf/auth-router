@@ -31,6 +31,7 @@ def answerFields (dir : String) (m : Mem) : Answer → IO (List (String × Json)
       ("primary_retry_ms", .num primary), ("reason", enc "disabled"), ("held_id", enc held)]
   | .notSignedIn => pure [("http_status", enc (404 : Nat)), ("reason", enc "not_signed_in")]
   | .nothing => pure [("http_status", enc (404 : Nat))]
+  | .unknownOnly name => Disk.fail s!"--only {name} names no login of the asked provider; write it as provider:name"
 
 def call (dir : String) (m : Mem) (cmd : Cmd) (by_ : String := "") : IO Mem := do
   pure (← event dir m (.call .full cmd) by_).1
@@ -73,7 +74,7 @@ def handle (dir : String) (req : Json) : IO (List (String × Json)) := do
       if (req.get? "cooldown_ms").isNone || cooldown == 0 then Disk.fail "a disabled hold needs a duration"
       let _ ← call dir m (.disable id model cooldown) (text "by")
       return [("disabled", enc true)]
-    let mut m ← call dir m (.limit id model status none cooldown)
+    let mut m ← call dir m (.limit id model status none cooldown) (if status == 402 then "payment required" else "")
     let body := (Json.readBytes (text "body").toUTF8).getD .null
     let error := (body.get? "error").getD body
     if status == 404 && error.getStr "code" == "model_not_found" then m ← call dir m (.noModel id model)
@@ -82,7 +83,11 @@ def handle (dir : String) (req : Json) : IO (List (String × Json)) := do
     return []
   | "enable" =>
     if text "provider" != "google" then Disk.fail "enable takes: google"
-    let _ ← call dir m .enableGoogle
+    let (m, out) ← event dir m (.call .full .enableGoogle)
+    for o in out do
+      if let .stillRefused id := o then
+        let name := ((m.state.pool.find? (·.id == id)).map (·.name)).getD id
+        Disk.fail s!"Google stays stopped: {id} was refused. Sign {name} in again, or remove it with 'remove {name}', then enable google"
     return []
   | "unavail" =>
     if text "id" == "" || text "model" == "" then Disk.fail "unavail requires id and model"

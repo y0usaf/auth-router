@@ -2,6 +2,7 @@ import json
 import os
 
 ACP = "antigravity-acp"
+GOOGLE = (ACP, "google-antigravity", "google-gemini-cli")
 FAR = 253000000000000
 MIN = 60000
 LOGINS = ["lo1", "lo2"]
@@ -15,6 +16,15 @@ ORDERS = [f"{ACP}:agy2,{ACP}:agy1", f"{ACP}:agy1,{ACP}:agy2", "deepseek:d2,deeps
 
 def cid(provider, name):
     return provider if provider == name else f"{provider}:{name}"
+
+
+def google(cid_):
+    return any(cid_ == p or cid_.startswith(p + ":") for p in GOOGLE)
+
+
+def unmatched(only, logins, providers):
+    wanted = [x for x in only.split(",") if x]
+    return bool(only) and (not wanted or any(logins.get(x) not in providers for x in wanted))
 
 
 def seed(root):

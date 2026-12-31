@@ -14,11 +14,11 @@ Not Lean: `curl` (HTTPS), found on `PATH`. Building needs `martel` and `bot-tool
 
 Against the C code it differs on purpose:
 
-- A login whose renewal answers `invalid_grant` is set aside until the next sign-in and the request moves to the next ready login. Google logins are the exception: `antigravity-acp`, `google-antigravity` and `google-gemini-cli` are all held as disabled until `enable google`, so a refused Google login never leads to another one. An organisation refusal (403) of a Google login does the same.
-- A disabled hold on any of those three providers shuts all of them.
+- A login whose renewal answers `invalid_grant` is set aside until it is signed in again or removed, and the request moves to the next ready login. Google logins (`antigravity-acp`, `google-antigravity`, `google-gemini-cli`) are the exception: all are held as disabled until `enable google`, and `enable google` is refused, naming the login, while a refused one is still there. `forget` does not clear a refusal.
+- Only a usage limit (429) moves from one Google login to another. A refused login, a 402, an organisation refusal (403) or a disabled hold on one of them shuts all three providers. A `model_not_found` takes that model away from all Google logins. A login is not passed over because it is signed out, `rotate_from` named it or its provider was excluded. `--only`, `--prefer`, `--top` and the stored order still choose a login. Other providers, API keys included, are as before.
 - A login and model can carry both a usage-limit hold and a disabled hold, so a 429 reported while it is disabled is kept and the longer one wins.
 - A request that waited for a renewal is decided again, so a hold placed meanwhile applies.
-- `--only` with a bare id such as `deepseek` limits that provider to that login.
+- `--only` takes ids of stored logins of an asked provider (`deepseek:d2`, or `deepseek` for the login of that name). Anything else, in a list too, is an error.
 
 ```sh
 lake build

@@ -35,6 +35,7 @@ def show_ : Answer → String
   | .disabled h r p => row 429 none false p r 0 false h
   | .notSignedIn => row 404 none false 0 0 0 true ""
   | .nothing => row 404 none false 0 0 0 false ""
+  | .unknownOnly _ => row 400 none false 0 0 0 false ""
 
 def output : Output → String
   | .reply tag a => s!"reply\t{tag}\t{show_ a}"
@@ -42,6 +43,7 @@ def output : Output → String
   | .renewFailed tag id => s!"renewFailed\t{tag}\t{id}"
   | .signInAgain id => s!"signInAgain\t{id}"
   | .denied => "denied"
+  | .stillRefused id => s!"stillRefused\t{id}"
 
 def holdRow (h : Hold) : String :=
   let kind := match h.kind with
@@ -94,13 +96,14 @@ def apply (r : Run) : List String → Run × List String
   | ["hold", id, model, ends, k] =>
     ({ r with state := { r.state with holds := r.state.holds ++ [⟨id, model, int ends, holdKind k⟩] } }, [])
   | ["holds"] => (r, r.state.holds.map holdRow ++ ["."])
+  | ["misses"] => (r, r.state.missing.map (fun m => s!"{m.id}\t{m.model}") ++ ["."])
   | ["miss", id, model] =>
     ({ r with state := { r.state with missing := r.state.missing ++ [⟨id, model⟩] } }, [])
   | ["route", rank, provider, model] =>
     ({ r with routes := r.routes ++ [⟨int rank, provider, model⟩] }, [])
   | ["choose", now, exclude, prefer, top, rotateFrom, only] =>
     ({ r with routes := [] },
-      [show_ (choose r.state.toWorld (int now) (request r.routes exclude prefer top rotateFrom only))])
+      [show_ (answer r.state.toWorld (int now) (request r.routes exclude prefer top rotateFrom only))])
   | "ev" :: now :: who :: args =>
     match event r who args with
     | some e =>
