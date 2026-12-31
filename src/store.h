@@ -59,6 +59,7 @@ typedef struct {
     char *kind;
     bool ready;
     bool refused;
+    bool signed_out;
 } cred_t;
 
 typedef struct {
@@ -77,6 +78,7 @@ typedef enum {
     GOOGLE_RUNS = 0,
     GOOGLE_DISABLED,
     GOOGLE_REFUSED,
+    GOOGLE_SIGNED_OUT,
     GOOGLE_HELD,
     GOOGLE_NO_MODEL
 } google_why_t;

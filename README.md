@@ -22,7 +22,7 @@ The daemon probes accounts in parallel (20 s ceiling per round; a slow or failin
 
 Each `antigravity-acp` account is its own native `agy acp --gemini-dir <dir>` instance. `<dir>` is `$AUTH_ROUTER_ACP_DIR/<name>`, else `$XDG_DATA_HOME/omp/antigravity-acp/<name>`, else `$HOME/.local/share/omp/antigravity-acp/<name>`, else `<state dir>/antigravity/<name>`.
 
-`auth-router login antigravity-acp <name>` runs `${AGY_BIN:-agy} acp --gemini-dir <dir> --login` with `SSH_TTY=agy-acp-file-auth` (so agy keeps its OAuth token in `<dir>/antigravity-cli/antigravity-oauth-token` instead of the shared keyring) and without `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_QUOTA_PROJECT`, `GEMINI_API_KEY` or `GOOGLE_API_KEY`. auth-router never reads, copies or stores that token; it records only the account's email in `<dir>/crest-login.json`. An account is routable once both files exist, and `token antigravity-acp <model>` answers with its `acp_dir`, rotating and cooling like any other credential.
+`auth-router login antigravity-acp <name>` runs `${AGY_BIN:-agy} acp --gemini-dir <dir> --login` with `SSH_TTY=agy-acp-file-auth` (so agy keeps its OAuth token in `<dir>/antigravity-cli/antigravity-oauth-token` instead of the shared keyring) and without `GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_QUOTA_PROJECT`, `GEMINI_API_KEY` or `GOOGLE_API_KEY`. auth-router never reads, copies or stores that token; it records only the account's email in `<dir>/crest-login.json`. An account is routable once both files exist, and `token antigravity-acp <model>` answers with its `acp_dir`, rotating and cooling like any other credential. An account that is not routable is skipped as never signed in only while its `crest-login.json` is readable and records no sign-in and there is no token file, which is what an unfinished first `login` leaves. Otherwise it counts as signed out and stops Google, as below.
 
 `--only <provider>:<name>` (`only` on the wire) limits that provider's candidates on `token` and `route` to one credential, so an account that is cooling down is never swapped for another account of the same provider; credentials of other providers in a `route` chain stay as they are. An `--only` entry that names no stored credential (or, on `token`, a credential of another provider) is an error.
 
@@ -35,6 +35,7 @@ Only a usage limit (429) may move a call from one Google login to another, acros
 | Trigger on one Google login | Google stays stopped until |
 | --- | --- |
 | refused login (`invalid_grant`) | it is signed in again or removed; `enable google` refuses meanwhile |
+| signed-out Antigravity ACP account, including one whose files cannot show that it was never signed in | it is signed in again or removed; `enable google` refuses meanwhile |
 | disabled hold, which has no end time whatever duration was sent | `auth-router enable google`; no bot runs it without y0usaf's explicit yes, and the restricted socket refuses it |
 | 402 | the hold ends |
 | 404 `model_not_found` (for requests naming that model only) | the login is signed in again, removed or forgotten |

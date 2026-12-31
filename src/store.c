@@ -100,7 +100,7 @@ void cred_list_free(cred_list_t *c) {
     memset(c, 0, sizeof(*c));
 }
 
-static void cred_list_push(cred_list_t *c, const char *name, const char *provider, const char *id, const char *kind, bool ready, bool refused) {
+static void cred_list_push(cred_list_t *c, const char *name, const char *provider, const char *id, const char *kind, bool ready, bool refused, bool signed_out) {
     if (c->len == c->cap) {
         size_t ncap = c->cap ? c->cap * 2 : 8;
         c->items = realloc(c->items, ncap * sizeof(cred_t));
@@ -113,6 +113,7 @@ static void cred_list_push(cred_list_t *c, const char *name, const char *provide
     c->items[c->len].kind = xstrdup(kind);
     c->items[c->len].ready = ready;
     c->items[c->len].refused = refused;
+    c->items[c->len].signed_out = signed_out;
     c->len++;
 }
 
@@ -620,7 +621,9 @@ void auth_google_stop(const cred_list_t *pool, const hold_list_t *holds, const u
     }
     for (size_t i = 0; pool && i < pool->len; i++) {
         const cred_t *c = &pool->items[i];
-        if (c->refused && auth_google_login(c)) google_take(out, GOOGLE_REFUSED, c->id, 0);
+        if (!auth_google_login(c)) continue;
+        if (c->refused) google_take(out, GOOGLE_REFUSED, c->id, 0);
+        if (c->signed_out) google_take(out, GOOGLE_SIGNED_OUT, c->id, 0);
     }
     for (size_t i = 0; unavail && i < unavail->len; i++) {
         const unavail_t *u = &unavail->items[i];
@@ -995,8 +998,9 @@ static bool google_signed_in(char *err, size_t err_n) {
     bool ok = true;
     for (size_t i = 0; ok && i < creds.len; i++) {
         const cred_t *c = &creds.items[i];
-        if (!c->refused || !auth_google_login(c)) continue;
-        snprintf(err, err_n, "%.100s: Google refused this login (invalid_grant), so Google stays stopped; sign it in again (auth-router login %.40s %.60s) or remove it (auth-router remove %.60s)", c->id, c->provider, c->name, c->name);
+        if ((!c->refused && !c->signed_out) || !auth_google_login(c)) continue;
+        snprintf(err, err_n, "%.100s: %s, so Google stays stopped; sign it in again (auth-router login %.40s %.60s) or remove it (auth-router remove %.60s)", c->id,
+                 c->refused ? "Google refused this login (invalid_grant)" : "this login needs sign-in (signed out)", c->provider, c->name, c->name);
         ok = false;
     }
     cred_list_free(&creds);
@@ -1179,19 +1183,21 @@ bool auth_credential_pick(const str_list_t *names, const cred_list_t *pool, cred
         for (size_t j = 0; j < pool->len; j++) {
             if (!used[j] && strcmp(pool->items[j].name, names->items[i]) == 0) {
                 used[j] = true;
-                cred_list_push(out, pool->items[j].name, pool->items[j].provider, pool->items[j].id, pool->items[j].kind, pool->items[j].ready, pool->items[j].refused);
+                cred_list_push(out, pool->items[j].name, pool->items[j].provider, pool->items[j].id, pool->items[j].kind, pool->items[j].ready, pool->items[j].refused, pool->items[j].signed_out);
                 break;
             }
         }
     }
     for (size_t j = 0; j < pool->len; j++) {
         if (!used[j]) {
-            cred_list_push(out, pool->items[j].name, pool->items[j].provider, pool->items[j].id, pool->items[j].kind, pool->items[j].ready, pool->items[j].refused);
+            cred_list_push(out, pool->items[j].name, pool->items[j].provider, pool->items[j].id, pool->items[j].kind, pool->items[j].ready, pool->items[j].refused, pool->items[j].signed_out);
         }
     }
     free(used);
     return true;
 }
+
+static bool acp_never_signed(const char *name);
 
 static bool auth_credentials_load(bool signed_logins_only, cred_list_t *out, char *err, size_t err_n) {
     memset(out, 0, sizeof(*out));
@@ -1209,7 +1215,7 @@ static bool auth_credentials_load(bool signed_logins_only, cred_list_t *out, cha
             auth_id_for_login(logins.items[i].name, id, sizeof(id));
             bool refused = false;
             ok = ok && auth_refused(id, logins.items[i].refresh, &refused, err, err_n);
-            cred_list_push(&pool, logins.items[i].name, "anthropic", id, "login", true, refused);
+            cred_list_push(&pool, logins.items[i].name, "anthropic", id, "login", true, refused, false);
         }
         for (size_t i = 0; i < ak->obj_len; i++) {
             const char *name = ak->obj[i].key;
@@ -1221,7 +1227,8 @@ static bool auth_credentials_load(bool signed_logins_only, cred_list_t *out, cha
                 auth_credential_id(prov, name, id, sizeof(id));
                 bool refused = false;
                 if (strcmp(kind, "oauth") == 0) ok = ok && auth_refused(id, j_str_at(entry, "refresh"), &refused, err, err_n);
-                cred_list_push(&pool, name, prov, id, kind, strcmp(kind, "acp") != 0 || acp_signed(name), refused);
+                bool ready = strcmp(kind, "acp") != 0 || acp_signed(name);
+                cred_list_push(&pool, name, prov, id, kind, ready, refused, !ready && !acp_never_signed(name));
             }
         }
         ok = ok && auth_credential_pick(&names, &pool, out, err, err_n);
@@ -1317,6 +1324,17 @@ bool acp_signed(const char *name) {
     acp_token_path(name, tok, sizeof(tok));
     struct stat st;
     return stat(tok, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+}
+
+static bool acp_never_signed(const char *name) {
+    jval_t *j = acp_marker(name);
+    if (!j) return false;
+    bool unrecorded = !j_obj_get(j, "signed") && !j_obj_get(j, "email");
+    j_free(j);
+    char tok[1100];
+    acp_token_path(name, tok, sizeof(tok));
+    struct stat st;
+    return unrecorded && stat(tok, &st) != 0 && errno == ENOENT;
 }
 
 void acp_note(const char *name, char *out, size_t n) {

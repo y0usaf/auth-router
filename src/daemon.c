@@ -252,7 +252,7 @@ static bool google_health(const cred_list_t *pool, const hold_list_t *holds, con
     const cred_t *c = auth_cred_by_id(pool, id);
     if (!c || !auth_google_login(c)) return false;
     if (strcmp(c->kind, "acp") == 0 && !c->ready) {
-        snprintf(health, n, "needs sign-in");
+        snprintf(health, n, "needs sign-in%s", c->signed_out ? " (all Google accounts are stopped)" : "");
         return true;
     }
     google_stop_t stop = {0};
@@ -263,7 +263,7 @@ static bool google_health(const cred_list_t *pool, const hold_list_t *holds, con
     if (stop.why == GOOGLE_DISABLED) {
         if (auth_disabled_hold(holds, id, now, NULL)) snprintf(health, n, "stopped: %s", AUTH_ENABLE_NOTE);
         else snprintf(health, n, "stopped: %s is %s", stop.id, AUTH_ENABLE_NOTE);
-    } else if (stop.why == GOOGLE_REFUSED) {
+    } else if (stop.why == GOOGLE_REFUSED || stop.why == GOOGLE_SIGNED_OUT) {
         snprintf(health, n, "stopped: %s needs sign-in", stop.id);
     } else if (stop.why == GOOGLE_HELD) {
         char span[64];
@@ -696,9 +696,10 @@ static jval_t *build_route_response(const policy_res_t *pres, const cred_t *cred
         j_obj_set(res, "retry", j_int(0));
         return res;
     }
-    if (!pres->has_selected && pres->stop == GOOGLE_REFUSED) {
+    if (!pres->has_selected && (pres->stop == GOOGLE_REFUSED || pres->stop == GOOGLE_SIGNED_OUT)) {
         char msg[512];
-        snprintf(msg, sizeof(msg), "%s: Google refused this login (invalid_grant), which can mean a ban; no other Google account is used until it is signed in again or removed", pres->held_id);
+        snprintf(msg, sizeof(msg), "%s: %s; no other Google account is used until it is signed in again or removed", pres->held_id,
+                 pres->stop == GOOGLE_REFUSED ? "Google refused this login (invalid_grant), which can mean a ban" : "needs sign-in (signed out)");
         jval_t *res = make_err(msg);
         j_obj_set(res, "reason", j_str("sign_in"));
         j_obj_set(res, "held_id", j_str(pres->held_id));

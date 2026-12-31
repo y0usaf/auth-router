@@ -5,6 +5,7 @@ import json
 import os
 import pty
 import select
+import shutil
 import signal
 import socket
 import ssl
@@ -663,6 +664,7 @@ def test_unfinished_and_acp_filtering(bin_path, tmp_dir):
         f.write("unfin\nacp1\ngood\n")
     with open(os.path.join(sdir, "auth.json"), "w") as f:
         json.dump({"acp1": {"type": "acp", "provider": "antigravity-acp"}}, f)
+    acp_seed(os.path.join(sdir, "antigravity"), "acp1", signed=False, token=False)
 
     env = {"AUTH_ROUTER_STATE_DIR": sdir}
     r1 = json.loads(run_cmd(bin_path, ["--direct", "token", "anthropic", "claude-opus-5-5", "--json"], env=env).stdout)
@@ -693,9 +695,12 @@ def acp_seed(root, name, email=None, signed=True, token=True):
         marker["email"] = email
     with open(os.path.join(d, "crest-login.json"), "w") as f:
         json.dump(marker, f)
+    path = os.path.join(d, "antigravity-cli", "antigravity-oauth-token")
     if token:
-        with open(os.path.join(d, "antigravity-cli", "antigravity-oauth-token"), "w") as f:
+        with open(path, "w") as f:
             json.dump({"token": {"access_token": f"agy-acc-{name}", "refresh_token": f"agy-ref-{name}"}}, f)
+    elif os.path.exists(path):
+        os.remove(path)
     return d
 
 
@@ -726,15 +731,14 @@ def test_acp_multi_instance(bin_path, tmp_dir):
     sdir = os.path.join(tmp_dir, "acp_multi_state")
     root = os.path.join(tmp_dir, "acp_multi_root")
     os.makedirs(sdir, mode=0o700, exist_ok=True)
-    names = ["agy3", "agy4", "agy1", "agy2"]
+    names = ["agy4", "agy1", "agy2"]
     with open(os.path.join(sdir, "auth.json"), "w") as f:
         json.dump({n: {"type": "acp", "provider": "antigravity-acp"} for n in names}, f)
     with open(os.path.join(sdir, "order"), "w") as f:
         f.write("\n".join(names) + "\n")
     acp_seed(root, "agy1", email="agy1@example.com")
     acp_seed(root, "agy2", email=None)
-    acp_seed(root, "agy3", email="agy3@example.com", token=False)
-    acp_seed(root, "agy4", signed=False)
+    acp_seed(root, "agy4", signed=False, token=False)
     env = {"AUTH_ROUTER_STATE_DIR": sdir, "AUTH_ROUTER_ACP_DIR": root}
 
     def tok():
@@ -756,7 +760,7 @@ def test_acp_multi_instance(bin_path, tmp_dir):
 
     lst = json.loads(run_cmd(bin_path, ["--direct", "json", "list"], env=env).stdout)
     notes = {c["name"]: c.get("note") for c in lst["credentials"]}
-    assert notes == {"agy1": "signed in as agy1@example.com", "agy2": "signed in", "agy3": "not signed in", "agy4": "not signed in"}, notes
+    assert notes == {"agy1": "signed in as agy1@example.com", "agy2": "signed in", "agy4": "not signed in"}, notes
 
     run_cmd(bin_path, ["--direct", "top", "agy2"], env=env)
     assert tok()["login"] == "agy2"
@@ -810,7 +814,7 @@ def test_acp_multi_instance(bin_path, tmp_dir):
     sdir2 = os.path.join(tmp_dir, "acp_none_state")
     os.makedirs(sdir2, mode=0o700, exist_ok=True)
     env2 = {"AUTH_ROUTER_STATE_DIR": sdir2, "AUTH_ROUTER_ACP_DIR": root}
-    for state in ({}, {"agy3": {"type": "acp", "provider": "antigravity-acp"}, "agy4": {"type": "acp", "provider": "antigravity-acp"}}):
+    for state in ({}, {"agy4": {"type": "acp", "provider": "antigravity-acp"}}):
         with open(os.path.join(sdir2, "auth.json"), "w") as f:
             json.dump(state, f)
         np = run_cmd(bin_path, ["--direct", "json", "token", "antigravity-acp", "gemini-4-neon"], env=env2, check=False)
@@ -818,7 +822,72 @@ def test_acp_multi_instance(bin_path, tmp_dir):
         n = json.loads(np.stdout)
         assert n["ok"] is False and n["reason"] == "not_signed_in" and n["provider"] == "antigravity-acp", n
         assert "no signed-in antigravity-acp account" in n["error"] and n["retry"] == 0, n
-    print("PASS antigravity-acp multi-instance select/rotate/cool/held/not-signed-in")
+    print("PASS antigravity-acp multi-instance select/rotate/cool/held; a never-signed-in account is skipped")
+
+
+def test_acp_signed_out_stops_google(bin_path, tmp_dir):
+    creds = {n: {"provider": "antigravity-acp", "type": "acp"} for n in ("agy3", "agy1", "agy2")}
+    creds["ag1"] = {"provider": "google-antigravity", "type": "oauth", "access": "old-ag1", "refresh": "ref-ag1", "expires": FAR}
+    creds["k"] = {"provider": "anthropic", "type": "api_key", "key": "sk-claude"}
+    victim = "antigravity-acp:agy3"
+    for daemon in (True, False):
+        for state in ("signed_out", "no_files", "bad_marker", "unrecorded_token"):
+            r = FakeRouter(bin_path, tmp_dir, f"signed_out_{state}", daemon, creds=creds)
+            try:
+                root = os.path.join(r.root, "acp")
+                for n in ("agy1", "agy2"):
+                    acp_seed(root, n, email=f"{n}@example.com")
+
+                def break_agy3():
+                    if state == "signed_out":
+                        acp_seed(root, "agy3", email="agy3@example.com", token=False)
+                    elif state == "no_files":
+                        shutil.rmtree(os.path.join(root, "agy3"), ignore_errors=True)
+                    elif state == "bad_marker":
+                        d = acp_seed(root, "agy3", token=False)
+                        with open(os.path.join(d, "crest-login.json"), "w") as f:
+                            f.write("{")
+                    else:
+                        acp_seed(root, "agy3", signed=False)
+
+                def stopped():
+                    for provider, extra in (("antigravity-acp", ()), ("antigravity-acp", ("--prefer", "agy1")),
+                                            ("antigravity-acp", ("--top", "agy1")), ("antigravity-acp", ("--rotate-from", "agy3")),
+                                            ("antigravity-acp", ("--only", "antigravity-acp:agy1")),
+                                            ("antigravity-acp", ("--only", f"{victim},antigravity-acp:agy1")),
+                                            ("antigravity-acp", ("--only", f"antigravity-acp:agy1,{victim}")),
+                                            ("google-antigravity", ())):
+                        got = r.ask(provider, *extra)
+                        assert got["ok"] is False and f"{victim}: needs sign-in" in got["error"], (state, provider, extra, got)
+                        assert "acp_dir" not in json.dumps(got) and "old-" not in json.dumps(got), got
+                    raw = json.loads(r.cli("json", "token", "antigravity-acp", "gemini", check=False).stdout)
+                    assert raw["reason"] == "sign_in" and raw["held_id"] == victim, raw
+                    got = json.loads(r.cli("route", "antigravity-acp:gemini", "anthropic:claude", "--json").stdout)
+                    assert got["login_id"] == "k" and got["key"] == "sk-claude", got
+                    health = r.health()
+                    assert health["agy3"] == "needs sign-in (all Google accounts are stopped)", (state, health)
+                    for n in ("agy1", "agy2", "ag1"):
+                        assert health[n] == f"stopped: {victim} needs sign-in", (state, health)
+                    assert health["k"] == "ready", health
+                    p = r.cli("enable", "google", check=False)
+                    assert p.returncode != 0, p
+                    for part in (victim, "auth-router login antigravity-acp agy3", "auth-router remove agy3"):
+                        assert part in p.stderr, p.stderr
+
+                break_agy3()
+                stopped()
+                acp_seed(root, "agy3", email="agy3@example.com")
+                assert r.ask("antigravity-acp")["login_id"] == "agy3"
+                assert r.ask("google-antigravity")["login_id"] == "ag1"
+                break_agy3()
+                stopped()
+                r.cli("remove", "agy3")
+                assert r.ask("antigravity-acp")["login_id"] == "agy1"
+                assert r.ask("google-antigravity")["login_id"] == "ag1"
+                assert set(r.health().values()) == {"ready"}, r.health()
+            finally:
+                r.close()
+    print("PASS a signed-out antigravity-acp account stops every Google login until it is signed in again or removed")
 
 
 def test_acp_only(bin_path, tmp_dir):
@@ -2638,7 +2707,7 @@ def test_acp_order(bin_path, tmp_dir):
     assert last["reason"] == "disabled" and last["held_id"] == "antigravity-acp:agy1", last
     with open(os.path.join(sdir, "limits"), "w") as f:
         f.write("")
-    acp_seed(root, "agy2", signed=False)
+    acp_seed(root, "agy2", signed=False, token=False)
     unsigned = run_cmd(bin_path, ["--direct", "token", "antigravity-acp", "gemini-4-neon", "--json", "--only", order], env=env, check=False)
     assert unsigned.returncode == 1 and "no signed-in antigravity-acp account" in unsigned.stderr and "agy1" not in unsigned.stdout, unsigned
     acp_seed(root, "agy2")
@@ -3301,6 +3370,7 @@ def test_google_invalid_grant_stops(bin_path, tmp_dir):
 
         r = FakeRouter(bin_path, tmp_dir, "google_refused_chain", daemon, creds=creds)
         try:
+            acp_seed(os.path.join(r.root, "acp"), "agy2", email="agy2@example.com")
             r.token["plan"] = {"ref-g1": 400}
             p = r.cli("route", *chain, check=False)
             assert p.returncode != 0 and "invalid_grant" in p.stdout + p.stderr, p
@@ -3422,7 +3492,7 @@ def test_enable_google_keeps_refused_stopped(bin_path, tmp_dir):
                         json.dump(creds, f)
 
                 patch(expires=1000)
-                acp_seed(os.path.join(r.root, "acp"), "agy2", signed=False)
+                acp_seed(os.path.join(r.root, "acp"), "agy2", signed=False, token=False)
                 assert r.health()["agy2"] == "needs sign-in", r.health()
                 r.token["plan"] = {"ref-ag1": 400}
                 got = r.ask("google-antigravity")
@@ -3507,6 +3577,7 @@ def main():
         test_unfinished_and_acp_filtering(bin_path, tmp)
         test_acp_dir_resolution(bin_path, tmp)
         test_acp_multi_instance(bin_path, tmp)
+        test_acp_signed_out_stops_google(bin_path, tmp)
         test_acp_only(bin_path, tmp)
         test_acp_order(bin_path, tmp)
         test_acp_native_login(bin_path, tmp)
