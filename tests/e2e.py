@@ -3562,6 +3562,64 @@ def test_only_unknown_name_is_an_error(bin_path, tmp_dir):
     print("PASS --only that names no login is an error, never another login")
 
 
+def test_only_cannot_pass_a_stopped_google_login(bin_path, tmp_dir):
+    creds = {n: {"provider": "antigravity-acp", "type": "acp"} for n in ("agy1", "agy3")}
+    for n, provider in (("ag1", "google-antigravity"), ("ag2", "google-antigravity"), ("gc1", "google-gemini-cli")):
+        creds[n] = {"provider": provider, "type": "oauth", "access": f"old-{n}", "refresh": f"ref-{n}", "expires": FAR}
+    creds["k"] = {"provider": "anthropic", "type": "api_key", "key": "sk-claude"}
+    ids = {n: f"{c['provider']}:{n}" for n, c in creds.items()}
+    asked = [
+        ("antigravity-acp", "agy1"), ("antigravity-acp", "agy1,agy3"), ("antigravity-acp", "agy3,agy1"),
+        ("google-antigravity", "ag2"), ("google-antigravity", "ag2,ag1"), ("google-antigravity", "ag1,ag2"),
+        ("google-gemini-cli", "gc1"),
+    ]
+    for daemon in (True, False):
+        for state in ("signed_out", "unrecorded_token", "refused"):
+            refused = state == "refused"
+            name = "ag1" if refused else "agy3"
+            victim = ids[name]
+            given = dict(creds, ag1=dict(creds["ag1"], expires=1000)) if refused else creds
+            r = FakeRouter(bin_path, tmp_dir, f"only_stopped_{state}", daemon, creds=given)
+            try:
+                root = os.path.join(r.root, "acp")
+                acp_seed(root, "agy1", email="agy1@example.com")
+                acp_seed(root, "agy3", email="agy3@example.com", token=state != "signed_out")
+                if state == "unrecorded_token":
+                    acp_seed(root, "agy3", signed=False)
+                if refused:
+                    r.token["plan"] = {"ref-ag1": 400}
+                    got = r.ask("google-antigravity", "gemini")
+                    assert got["ok"] is False and "invalid_grant" in got["error"], got
+                why = "Google refused this login (invalid_grant), which can mean a ban" if refused else "needs sign-in (signed out)"
+                error = f"{victim}: {why}; no other Google account is used until it is signed in again or removed"
+                want = {"v": 1, "ok": False, "error": error, "reason": "sign_in", "held_id": victim,
+                        "http_status": 404, "retry_ms": 0, "retry": 0}
+                for provider, names in asked:
+                    only = ",".join(ids[n] for n in names.split(","))
+                    p = r.cli("token", provider, "gemini", "--only", only, "--json", check=False)
+                    assert (p.returncode, p.stdout, p.stderr) == (1, "", f"auth-router: {error}\n"), (state, daemon, only, p)
+                    if daemon:
+                        wire = {"v": 1, "op": "token", "provider": provider, "model": "gemini", "only": only}
+                        got = unix_rpc_raw(r.sock, json.dumps(wire))
+                        assert got == want, (state, only, got)
+                got = json.loads(r.cli("route", "antigravity-acp:gemini", "anthropic:claude",
+                                       "--only", ids["agy1"], "--json").stdout)
+                assert (got["login_id"], got["key"]) == ("k", "sk-claude"), (state, got)
+                health = r.health()
+                assert health[name] == "needs sign-in (all Google accounts are stopped)", (state, health)
+                for other in creds:
+                    if other not in (name, "k"):
+                        assert health[other] == f"stopped: {victim} needs sign-in", (state, other, health)
+                p = r.cli("enable", "google", check=False)
+                said = "Google refused this login (invalid_grant)" if refused else "this login needs sign-in (signed out)"
+                assert (p.returncode, p.stderr) == (1, f"auth-router: {victim}: {said}, so Google stays stopped; sign it in again "
+                        f"(auth-router login {creds[name]['provider']} {name}) or remove it (auth-router remove {name})\n"), (state, p)
+                assert r.token["hits"] == (["ref-ag1"] if refused else []), (state, r.token["hits"])
+            finally:
+                r.close()
+    print("PASS --only never passes a signed-out or refused Google login; the answer names the login to sign in")
+
+
 def main():
     bin_path = sys.argv[1]
     closure_size_file = sys.argv[2] if len(sys.argv) > 2 else None
@@ -3604,6 +3662,7 @@ def main():
         test_google_single_rule(bin_path, tmp)
         test_enable_google_keeps_refused_stopped(bin_path, tmp)
         test_only_unknown_name_is_an_error(bin_path, tmp)
+        test_only_cannot_pass_a_stopped_google_login(bin_path, tmp)
     print("ALL E2E PASSED")
 
 
