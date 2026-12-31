@@ -44,7 +44,7 @@ def output : Output → String
   | .renewFailed tag id => s!"renewFailed\t{tag}\t{id}"
   | .signInAgain id => s!"signInAgain\t{id}"
   | .denied => "denied"
-  | .stillRefused id => s!"stillRefused\t{id}"
+  | .signInFirst id => s!"signInFirst\t{id}"
 
 def holdRow (h : Hold) : String :=
   let kind := match h.kind with

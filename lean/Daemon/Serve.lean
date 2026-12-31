@@ -72,7 +72,7 @@ def Server.deliver (sv : Server) (outs : List Output) (trouble : String) : IO Se
     | .renewFailed tag id => sv := sv.tell tag (failure s!"{id} refresh: {trouble}") now
     | .signInAgain id => complain s!"{id} was refused; sign it in again"
     | .denied => complain "a request was denied"
-    | .stillRefused id => complain s!"{id} is still refused"
+    | .signInFirst id => complain s!"{id} needs sign-in"
   return sv
 
 def Server.abandon (sv : Server) (id trouble : String) : IO Server := do

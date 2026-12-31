@@ -22,10 +22,17 @@ structure Picks where
   fields : List (String × Json) := []
   words : List String := []
   json : Bool := false
+  bad : Option String := none
 
 def pickFlags : List (String × String) :=
   [("--prefer", "prefer"), ("--top", "top"), ("--rotate-from", "rotate_from"), ("--only", "only"),
    ("--exclude-provider", "exclude_provider")]
+
+def Picks.word (p : Picks) (w : String) : Picks :=
+  if w.startsWith "-" then { p with bad := p.bad <|> some w } else { p with words := p.words ++ [w] }
+
+def Picks.check (p : Picks) : IO Unit := do
+  if let some flag := p.bad then Disk.fail s!"unknown or incomplete option: {flag}"
 
 def picking (excludes : Bool) : List String → Picks → Picks
   | [], p => p
@@ -37,10 +44,11 @@ def picking (excludes : Bool) : List String → Picks → Picks
         | none => p.fields }
     else match pickFlags.find? (·.1 == flag) with
       | some (_, key) =>
-        if key == "exclude_provider" && !excludes then picking excludes (value :: rest) { p with words := p.words ++ [flag] }
+        if key == "exclude_provider" && !excludes then picking excludes (value :: rest) (p.word flag)
+        else if key == "only" && value == "" then picking excludes rest { p with bad := p.bad <|> some flag }
         else picking excludes rest { p with fields := if value == "" then p.fields else p.fields ++ [(key, enc value)] }
-      | none => picking excludes (value :: rest) { p with words := p.words ++ [flag] }
-  | word :: rest, p => picking excludes rest { p with words := p.words ++ [word] }
+      | none => picking excludes (value :: rest) (p.word flag)
+  | word :: rest, p => picking excludes rest (p.word word)
 
 def routeSpec (arg : String) : IO (String × String) := do
   let sep := if arg.contains ':' then ":" else "/"
@@ -95,7 +103,9 @@ def jsonCommand (o : Options) (args : List String) : IO UInt32 := do
     | ["rotate", provider] => pure (wire "rotate" [("provider", enc provider)])
     | "cool" :: rest => pure (wire "cool" (← coolArgs rest))
     | ["token", provider] => pure (wire "token" [("provider", enc provider), ("model", enc "")])
-    | ["token", provider, model] => pure (wire "token" [("provider", enc provider), ("model", enc model)])
+    | ["token", provider, model] =>
+      if model.startsWith "-" then Disk.fail "unknown json subcommand: token"
+      pure (wire "token" [("provider", enc provider), ("model", enc model)])
     | ["antigravity", name] =>
       let entry := (← loadAuth o.dir).find? fun e => e.1 == name && e.2.getStr "type" == "acp" && providerOf name e.2 == acp
       if entry.isNone then Disk.fail s!"{name} is not an Antigravity ACP account"
@@ -210,6 +220,7 @@ def run (o : Options) (command : String) (rest : List String) : IO UInt32 := do
     return 0
   | "token" =>
     let p := picking false rest {}
+    p.check
     let provider :: more := p.words | Disk.fail "usage: auth-router token <provider> [model]"
     let reply ← checked o (wire "token" ([("provider", enc provider), ("model", enc (more.head?.getD ""))] ++ p.fields))
     let status := (whole reply "http_status").getD 404
@@ -221,6 +232,7 @@ def run (o : Options) (command : String) (rest : List String) : IO UInt32 := do
     return if status == 200 then 0 else 1
   | "route" =>
     let p := picking true rest {}
+    p.check
     if p.words.isEmpty then Disk.fail "usage: auth-router route <provider:model ...>"
     let routes ← p.words.zipIdx.mapM fun (word, rank) => do
       let (provider, model) ← routeSpec word

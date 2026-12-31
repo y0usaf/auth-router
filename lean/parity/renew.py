@@ -297,12 +297,12 @@ def main():
     victim.wait()
     held.close()
     check("not yet recorded", w.read("limits"), "")
-    check("recorded before serving", [w.lean("google-antigravity"), w.server.hits, w.journals()], ["429 disabled", ["g1"], []])
+    check("recorded before serving", [w.lean("google-antigravity"), w.server.hits, w.journals()], ["404", ["g1"], []])
     passes("CRASH killed before recording a Google refusal: no other Google login is given", w)
 
     w = world(oauth=[("g1", "google-antigravity"), ("g2", "google-antigravity")], plan={"g1": "refuse"})
     check("refused", [w.lean("google-antigravity"), w.lean("google-antigravity"), w.lean("google-antigravity", only="google-antigravity:g2"), w.server.hits],
-          ["429 disabled", "429 disabled", "429 disabled", ["g1"]])
+          ["404", "404", "404", ["g1"]])
     check("on disk", [w.read("limits"), w.read("disabled").split("\t")[:2], w.read("refused").split("\t")[0]],
           ["google-antigravity:g1\t\t253402300799000\tdisabled\n", ["google-antigravity:g1", "invalid_grant"], "google-antigravity:g1"])
     for request in ({"op": "enable", "provider": "google"}, {"op": "forget", "id": "google-antigravity:g1"}, {"op": "enable", "provider": "google"}):
@@ -310,8 +310,8 @@ def main():
             w.op(**request)
             continue
         error = w.error(**request)
-        assert all(x in error for x in ("google-antigravity:g1", "Sign g1 in again", "remove g1")), error
-    check("still stopped", [w.lean("google-antigravity"), w.server.hits], ["429 disabled", ["g1"]])
+        assert all(x in error for x in ("google-antigravity:g1", "auth-router login google-antigravity g1", "auth-router remove g1")), error
+    check("still stopped", [w.lean("google-antigravity"), w.server.hits], ["404", ["g1"]])
     entries = json.loads(w.read("auth.json"))
     entries["g1"].update(access="signed-again", refresh="ref-g1-7", expires=FAR)
     w.write("auth.json", json.dumps(entries))
@@ -321,7 +321,7 @@ def main():
     passes("refused Google login: enable google is refused until that login is signed in again", w)
 
     w = world(oauth=[("g1", "google-antigravity"), ("g2", "google-antigravity")], plan={"g1": "refuse"})
-    check("refused", w.lean("google-antigravity"), "429 disabled")
+    check("refused", w.lean("google-antigravity"), "404")
     assert "google-antigravity:g1" in w.error(op="enable", provider="google")
     w.op(op="remove", name="g1")
     check("removed is not enough", w.lean("google-antigravity"), "429 disabled")
@@ -392,7 +392,7 @@ def main():
     second = w.start(op="token", provider="google-antigravity")
     time.sleep(0.3)
     w.server.gate.set()
-    check("waiter does not ask again", [w.done(first), w.done(second), w.server.hits], ["429 disabled", "429 disabled", ["g1"]])
+    check("waiter does not ask again", [w.done(first), w.done(second), w.server.hits], ["404", "404", ["g1"]])
     passes("a caller waiting on a refused Google renewal does not send it again", w)
 
     w = world(logins=["a", "b"], plan={"a": "refuse"})

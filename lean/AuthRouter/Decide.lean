@@ -29,9 +29,12 @@ def Cred.signed (c : Cred) : Bool := c.sign == .on
 inductive Marker | unreadable | unconfirmed | confirmed
   deriving DecidableEq, Repr
 
-def signOf : Marker → Bool → SignIn
-  | .confirmed, true => .on
-  | .unconfirmed, _ => .never
+inductive TokenFile | absent | unusable | present
+  deriving DecidableEq, Repr
+
+def signOf : Marker → TokenFile → SignIn
+  | .confirmed, .present => .on
+  | .unconfirmed, .absent => .never
   | _, _ => .out
 
 def signedOut (c : Cred) : Bool := google c.provider && c.sign == .out
@@ -90,7 +93,12 @@ inductive Login
 
 def googleOff (w : World) : Option String := (w.holds.find? Hold.lasting).map (·.id)
 
-def needsSignIn (w : World) : Option String := (w.pool.find? signedOut).map (·.id)
+def refusedLogin (w : World) (c : Cred) : Bool := google c.provider && w.refused.contains c.id
+
+def needsSignIn (w : World) : Option String := ((w.pool.find? (refusedLogin w)).or (w.pool.find? signedOut)).map (·.id)
+
+def disabledOff (w : World) : Option String :=
+  (w.holds.find? fun h => h.lasting && !w.refused.contains h.id).map (·.id)
 
 def googleStopped (w : World) : Bool := (googleOff w).isSome || (needsSignIn w).isSome
 
@@ -188,14 +196,17 @@ inductive Answer
 
 def refusal (w : World) (req : Req) : Answer :=
   if (openRoutes req).any (google ·.provider) then
-    match googleOff w with
+    match disabledOff w with
     | some held => .disabled held maxCooldownMs 0
     | none =>
       match needsSignIn w with
       | some id => .signIn id
       | none =>
-        if (openRoutes req).any (·.provider == acp) && !(cands w req).any (·.cred.kind == .acp) then .notSignedIn
-        else .nothing
+        match googleOff w with
+        | some held => .disabled held maxCooldownMs 0
+        | none =>
+          if (openRoutes req).any (·.provider == acp) && !(cands w req).any (·.cred.kind == .acp) then .notSignedIn
+          else .nothing
   else .nothing
 
 def choose (w : World) (now : Int) (req : Req) : Answer :=
@@ -231,13 +242,14 @@ def walk (w : World) (now : Int) (req : Req) : List String → Nat → Option (I
     match choose w now { req with only := id } with
     | .give c f p n => asFallback rank (.give c f p n)
     | .disabled h r p => .disabled h r p
+    | .signIn x => .signIn x
     | a =>
       if disabledEnd w.holds id now > now then
         .disabled id (disabledEnd w.holds id now - now) (primaryOf a)
       else
         match a with
         | .wait r p => walk w now req rest (rank + 1) (some (sooner held r p))
-        | a => a
+        | a => if w.refused.contains id && !googleId id then walk w now req rest (rank + 1) held else a
 
 def ordered (only : String) : Bool := only.toList.contains ','
 

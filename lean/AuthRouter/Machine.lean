@@ -63,7 +63,7 @@ inductive Output
   | renewFailed (tag : Nat) (id : String)
   | signInAgain (id : String)
   | denied
-  | stillRefused (id : String)
+  | signInFirst (id : String)
   deriving Repr, DecidableEq
 
 def holdOf (id model : String) (ends : Int) (kind : HoldKind) : Hold :=
@@ -102,7 +102,8 @@ def limitEnd (now : Int) (reset : Option Int) (cooldown : Int) : Int :=
 def limitKind (now : Int) (reset : Option Int) : HoldKind :=
   if (reset.filter fun t => decide (t > now)).isSome then .reset else .cool
 
-def refusedGoogle (s : State) : Option String := s.refused.find? googleId
+def waitsFor (s : State) : Option String :=
+  ((s.pool.find? fun c => refusedLogin s.toWorld c || signedOut c).map (·.id)).or (s.refused.find? googleId)
 
 def forgetId (s : State) (now : Int) (id : String) : State :=
   { s with
@@ -183,8 +184,8 @@ def run1 (s : State) (who : Caller) (now : Int) : Cmd → State × List Output
     else ({ s with missing := ⟨resolve s.pool id, model⟩ :: s.missing }, [])
   | .forget id => ({ forgetId s now id with refused := s.refused }, [])
   | .enableGoogle =>
-    match refusedGoogle s with
-    | some id => (s, [.stillRefused id])
+    match waitsFor s with
+    | some id => (s, [.signInFirst id])
     | none => ({ s with holds := enable s.holds now }, [])
   | .save c =>
     let t := forgetId s now c.id

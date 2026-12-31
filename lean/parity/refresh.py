@@ -179,7 +179,7 @@ def main():
     row("refused Google login, plain request", got,
         lean(build, [], ["google", ("g1", "refused"), "google"], google=["g1", "g2"]),
         ["error", "error", ["g1", "g1"]],
-        ["renew g1", "signInAgain g1", "reply 429", "reply 429"])
+        ["renew g1", "signInAgain g1", "reply 401", "reply 401"])
     d.close()
 
     print("\n".join(rows))

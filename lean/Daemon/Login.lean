@@ -593,7 +593,7 @@ def acpSignIn (name : String) : IO Unit := do
   say s!"Signing {name} in with agy acp --gemini-dir {folder} --login"
   try runAgy folder
   catch e => Disk.fail s!"Google sign-in for {name} did not finish ({e})"
-  if !(← hasToken token) then Disk.fail s!"agy exited without writing {token}; {name} is not signed in"
+  if (← tokenFile token) != .present then Disk.fail s!"agy exited without writing {token}; {name} is not signed in"
   chmod token 0o600
   let label ← emailOfToken token name
   let label ← try

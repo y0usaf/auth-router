@@ -126,14 +126,11 @@ def answerFields (dir : String) (m : Mem) : Answer → IO (List (String × Json)
       [("reason", enc "not_signed_in"), ("provider", enc acp), ("http_status", num 404), ("retry_ms", num 0),
        ("retry", num 0)])
   | .signIn id =>
-    let held := m.state.pool.find? (·.id == id)
-    let name := (held.map (·.name)).getD id
-    let provider := (held.map (·.provider)).getD acp
-    pure (failure
-        (s!"no signed-in {provider} account can serve: {id} needs sign-in, so Google is stopped until it is signed in " ++
-          s!"again or removed; run: auth-router login {provider} {name}, or: auth-router remove {name}") ++
-      [("reason", enc "needs_sign_in"), ("provider", enc provider), ("held_id", enc id), ("http_status", num 404),
-       ("retry_ms", num 0), ("retry", num 0)])
+    let why := if m.state.refused.contains id then "Google refused this login (invalid_grant), which can mean a ban"
+      else "needs sign-in (signed out)"
+    pure (failure s!"{id}: {why}; no other Google account is used until it is signed in again or removed" ++
+      [("reason", enc "sign_in"), ("held_id", enc id), ("http_status", num 404), ("retry_ms", num 0),
+       ("retry", num 0)])
   | .nothing => pure (unserved 404 0 0 [])
   | .unknownOnly name => Disk.fail s!"--only {name} names no login of the asked provider; write it as provider:name"
 
@@ -154,10 +151,14 @@ def rest (h : Hold) (now : Int) : String :=
 def needsOwnSignIn (w : World) (id : String) : Bool :=
   w.refused.contains id || w.pool.any fun c => c.id == id && signedOut c
 
+def stoppedByHold : String := "stopped, until: auth-router enable google"
+
 def health (w : World) (now : Int) (id : String) : String :=
-  if needsOwnSignIn w id then "needs sign-in"
-  else if googleId id && (googleOff w).isSome then "stopped, until: auth-router enable google"
-  else if googleId id && (needsSignIn w).isSome then s!"stopped, until: {(needsSignIn w).getD ""} is signed in again or removed"
+  if needsOwnSignIn w id then
+    if googleId id then "needs sign-in (all Google accounts are stopped)" else "needs sign-in"
+  else if googleId id && (disabledOff w).isSome then stoppedByHold
+  else if googleId id && (needsSignIn w).isSome then s!"stopped: {(needsSignIn w).getD ""} needs sign-in"
+  else if googleId id && (googleOff w).isSome then stoppedByHold
   else
     let mine := w.holds.filter fun h => h.id == id && h.ends > now
     let base := (mine.filter (·.model == "")).foldl (fun (best : Option Hold) h =>
@@ -428,9 +429,14 @@ def handle (dir : String) (m : Mem) (who : Caller) (info : Info) (req : Json) : 
     let ended := ((m.state.holds.filter Hold.lasting).map (·.id)).eraseDups
     let (m, out) ← call dir m who .enableGoogle
     for o in out do
-      if let .stillRefused id := o then
-        let name := ((m.state.pool.find? (·.id == id)).map (·.name)).getD id
-        Disk.fail s!"Google stays stopped: {id} was refused. Sign {name} in again, or remove it with 'remove {name}', then enable google"
+      if let .signInFirst id := o then
+        let held := m.state.pool.find? (·.id == id)
+        let name := (held.map (·.name)).getD id
+        let provider := (held.map (·.provider)).getD acp
+        let why := if m.state.refused.contains id then "Google refused this login (invalid_grant)"
+          else "this login needs sign-in (signed out)"
+        Disk.fail (s!"{id}: {why}, so Google stays stopped; sign it in again (auth-router login {provider} {name}) " ++
+          s!"or remove it (auth-router remove {name})")
     done m [("enabled", .arr (ended.map fun id => enc id))]
   | "unavail" =>
     if text "id" == "" || text "model" == "" then Disk.fail "unavail requires id and model"

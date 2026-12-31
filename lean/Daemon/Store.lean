@@ -171,18 +171,23 @@ def acpMarker (dir name : String) : IO Json := do
 def acpTokenPath (dir name : String) : IO String := do
   pure s!"{← acpDir dir name}/antigravity-cli/antigravity-oauth-token"
 
-def hasToken (path : String) : IO Bool := do
+def tokenFile (path : String) : IO TokenFile := do
   try
     let meta_ ← (System.FilePath.mk path).metadata
-    return meta_.type == .file && meta_.byteSize > 0
-  catch _ => return false
+    return if meta_.type == .file && meta_.byteSize > 0 then .present else .unusable
+  catch
+    | .noFileOrDirectory .. => return .absent
+    | _ => return .unusable
 
 def markerOf : Json → Marker
-  | marker@(.obj _) => if marker.getBool "signed" || marker.getStr "email" != "" then .confirmed else .unconfirmed
+  | marker@(.obj _) =>
+    if marker.getBool "signed" || marker.getStr "email" != "" then .confirmed
+    else if (marker.get? "signed").isNone && (marker.get? "email").isNone then .unconfirmed
+    else .unreadable
   | _ => .unreadable
 
 def acpSign (dir name : String) : IO SignIn := do
-  pure (signOf (markerOf (← acpMarker dir name)) (← hasToken (← acpTokenPath dir name)))
+  pure (signOf (markerOf (← acpMarker dir name)) (← tokenFile (← acpTokenPath dir name)))
 
 def acpSigned (dir name : String) : IO Bool := do
   pure ((← acpSign dir name) == .on)

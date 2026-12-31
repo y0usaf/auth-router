@@ -152,11 +152,14 @@ theorem serves_gives {w now req c} (h : Serves w now req c) :
 def Spent (w : World) (now : Int) (req : Req) (id : String) : Prop :=
   (∃ r p, choose w now { req with only := id } = .wait r p) ∧ disabledEnd w.holds id now ≤ now
 
+def Passed (w : World) (now : Int) (req : Req) (id : String) : Prop :=
+  Spent w now req id ∨ (id ∈ w.refused ∧ googleId id = false)
+
 theorem walk_give {w now req c f p n} : ∀ (ids : List String) (rank : Nat) (held : Option (Int × Int)),
     walk w now req ids rank held = .give c f p n →
     ∃ pre id post, ids = pre ++ id :: post ∧
       (∃ f' p' n', choose w now { req with only := id } = .give c f' p' n') ∧
-      ∀ j ∈ pre, Spent w now req j := by
+      ∀ j ∈ pre, Passed w now req j := by
   intro ids
   induction ids with
   | nil =>
@@ -164,24 +167,35 @@ theorem walk_give {w now req c f p n} : ∀ (ids : List String) (rank : Nat) (he
     cases held <;> simp [walk] at h
   | cons id rest ih =>
     intro rank held h
+    have later : ∀ rank held, Passed w now req id → walk w now req rest rank held = .give c f p n →
+        ∃ pre id' post, id :: rest = pre ++ id' :: post ∧
+          (∃ f' p' n', choose w now { req with only := id' } = .give c f' p' n') ∧
+          ∀ j ∈ pre, Passed w now req j := by
+      intro rank held passed h
+      obtain ⟨pre, id', post, eq, give, before_⟩ := ih _ _ h
+      refine ⟨id :: pre, id', post, by simp [eq], give, fun j mem => ?_⟩
+      rcases List.mem_cons.mp mem with rfl | mem
+      · exact passed
+      · exact before_ j mem
     unfold walk at h
     split at h
     · rename_i d f' p' n' found
       simp only [asFallback, Answer.give.injEq] at h
       exact ⟨[], id, rest, rfl, ⟨f', p', n', h.1 ▸ found⟩, by simp⟩
     · simp at h
-    · rename_i notGive notDisabled
+    · simp at h
+    · rename_i notGive _ _
       split at h
       · simp at h
       · rename_i notOff
         split at h
         · rename_i r p found
-          obtain ⟨pre, id', post, eq, give, spent⟩ := ih _ _ h
-          refine ⟨id :: pre, id', post, by simp [eq], give, fun j mem => ?_⟩
-          rcases List.mem_cons.mp mem with rfl | mem
-          · exact ⟨⟨r, p, found⟩, by omega⟩
-          · exact spent j mem
-        · exact absurd h (notGive _ _ _ _)
+          exact later _ _ (.inl ⟨⟨r, p, found⟩, by omega⟩) h
+        · split at h
+          · rename_i passes
+            simp only [Bool.and_eq_true, List.contains_iff_mem, Bool.not_eq_true'] at passes
+            exact later _ _ (.inr passes) h
+          · exact absurd h (notGive _ _ _ _)
 
 theorem first_in_order_wins {w now req id rest rank held c f p n}
     (h : choose w now { req with only := id } = .give c f p n) :
@@ -201,10 +215,17 @@ theorem walk_stops_at_disabled {w now req id rest rank held r p}
     walk w now req (id :: rest) rank held = .disabled id (disabledEnd w.holds id now - now) p := by
   simp [walk, limited, disabled, primaryOf]
 
-theorem ordered_moves_on_only_when_spent {w now req c f p n}
+theorem walk_moves_past_a_refused_login {w now req id rest rank held}
+    (nothing : choose w now { req with only := id } = .nothing) (refused : id ∈ w.refused)
+    (other : googleId id = false) (notDisabled : disabledEnd w.holds id now ≤ now) :
+    walk w now req (id :: rest) rank held = walk w now req rest (rank + 1) held := by
+  have : ¬ disabledEnd w.holds id now > now := by omega
+  simp [walk, nothing, this, refused, other]
+
+theorem ordered_moves_on_only_when_spent_or_refused {w now req c f p n}
     (isList : ordered req.only = true) (h : answer w now req = .give c f p n) :
     ∃ pre id post, order req.only = pre ++ id :: post ∧
-      Serves w now { req with only := id } c ∧ ∀ j ∈ pre, Spent w now req j := by
+      Serves w now { req with only := id } c ∧ ∀ j ∈ pre, Passed w now req j := by
   unfold answer at h
   split at h
   · simp at h
@@ -216,7 +237,7 @@ theorem answer_serves {w now req c f p n} (h : answer w now req = .give c f p n)
     ∃ only, Serves w now { req with only } c ∧
       (if ordered req.only then only ∈ order req.only else only = req.only) := by
   by_cases isList : ordered req.only = true
-  · obtain ⟨pre, id, post, eq, serves, _⟩ := ordered_moves_on_only_when_spent isList h
+  · obtain ⟨pre, id, post, eq, serves, _⟩ := ordered_moves_on_only_when_spent_or_refused isList h
     exact ⟨id, serves, by simp [isList, eq]⟩
   · unfold answer at h
     split at h
@@ -532,10 +553,15 @@ theorem google_stays_off_forever : ∀ (events : List (Int × Event)) (s : State
     exact ih _ (google_stays_off off (notEnable x List.mem_cons_self))
       fun y mem => notEnable y (List.mem_cons_of_mem _ mem)
 
-theorem enable_google_ends_it (s now) (none_ : ∀ id ∈ s.refused, googleId id = false) :
+theorem enable_google_ends_it (s now) (none_ : ∀ id ∈ s.refused, googleId id = false)
+    (served : ∀ x ∈ s.pool, refusedLogin s.toWorld x = false ∧ signedOut x = false) :
     ¬ GoogleOff (step s now (.call .full .enableGoogle)).1 := by
-  have free : refusedGoogle s = none := by
-    simpa [refusedGoogle, List.find?_eq_none] using none_
+  have nobody : s.pool.find? (fun c => refusedLogin s.toWorld c || signedOut c) = none := by
+    refine List.find?_eq_none.mpr fun x mem => ?_
+    simp [served x mem]
+  have nothing : s.refused.find? googleId = none := by
+    simpa [List.find?_eq_none] using none_
+  have free : waitsFor s = none := by simp [waitsFor, nobody, nothing]
   simp only [GoogleOff, step, allowed, ↓reduceIte, run1, free, enable, not_exists, not_and, Bool.not_eq_true]
   intro h mem
   split at mem
@@ -545,14 +571,25 @@ theorem enable_google_ends_it (s now) (none_ : ∀ id ∈ s.refused, googleId id
     simp only [List.any_eq_true, not_exists, not_and, Bool.not_eq_true] at off
     exact off h mem
 
+theorem enable_google_waits {s : State} {now named} (waits : waitsFor s = some named) :
+    step s now (.call .full .enableGoogle) = (s, [.signInFirst named]) := by
+  simp [step, allowed, run1, waits]
+
 theorem enable_google_waits_for_a_refused_login {s : State} {now id} (refused : id ∈ s.refused)
-    (isGoogle : googleId id = true) : ∃ named ∈ s.refused, googleId named = true ∧
-      step s now (.call .full .enableGoogle) = (s, [.stillRefused named]) := by
-  cases first : s.refused.find? googleId with
-  | none => exact absurd isGoogle (List.find?_eq_none.mp first id refused)
-  | some named =>
-    refine ⟨named, List.mem_of_find?_eq_some first, List.find?_some first, ?_⟩
-    simp [step, allowed, run1, refusedGoogle, first]
+    (isGoogle : googleId id = true) : ∃ named, step s now (.call .full .enableGoogle) = (s, [.signInFirst named]) := by
+  cases first : waitsFor s with
+  | some named => exact ⟨named, enable_google_waits first⟩
+  | none =>
+    simp only [waitsFor, Option.or_eq_none_iff] at first
+    exact absurd isGoogle (List.find?_eq_none.mp first.2 id refused)
+
+theorem enable_google_waits_for_a_signed_out_login {s : State} {now x} (mem : x ∈ s.pool)
+    (out : signedOut x = true) : ∃ named, step s now (.call .full .enableGoogle) = (s, [.signInFirst named]) := by
+  cases first : waitsFor s with
+  | some named => exact ⟨named, enable_google_waits first⟩
+  | none =>
+    simp only [waitsFor, Option.or_eq_none_iff, Option.map_eq_none_iff] at first
+    exact absurd (List.find?_eq_none.mp first.1 x mem) (by simp [out])
 
 theorem no_google_while_off {s now e t c f p n} (off : GoogleOff s)
     (h : Output.reply t (.give c f p n) ∈ (step s now e).2) : google c.cred.provider = false := by
@@ -616,25 +653,30 @@ theorem organisation_refusal_of_google_shuts_google {s now who id cooldown}
   simp only [step, ok, ↓reduceIte, run1, fits, orgKind, isGoogle]
   exact record_disabled_google_is_lasting isGoogle
 
-theorem choose_google_off {w now req} (off : ∃ h ∈ w.holds, h.lasting = true)
+theorem choose_google_off {w now req} (off : ∃ h ∈ w.holds, h.lasting = true ∧ h.id ∉ w.refused)
     (onlyGoogle : ∀ r ∈ openRoutes req, google r.provider = true) (someRoute : openRoutes req ≠ []) :
     ∃ held, choose w now req = .disabled held maxCooldownMs 0 := by
-  obtain ⟨held, found⟩ : ∃ held, googleOff w = some held := by
-    obtain ⟨h, mem, lasting⟩ := off
+  obtain ⟨held, found⟩ : ∃ held, disabledOff w = some held := by
+    obtain ⟨h, mem, lasting, kept⟩ := off
+    cases first : w.holds.find? (fun h => h.lasting && !w.refused.contains h.id) with
+    | none => exact absurd (List.find?_eq_none.mp first h mem) (by simp [lasting, kept])
+    | some x => exact ⟨x.id, by simp only [disabledOff, first, Option.map_some]⟩
+  have isOff : (googleOff w).isSome = true := by
+    obtain ⟨h, mem, lasting, _⟩ := off
     cases first : w.holds.find? Hold.lasting with
     | none => exact absurd lasting (List.find?_eq_none.mp first h mem)
-    | some x => exact ⟨x.id, by simp [googleOff, first]⟩
+    | some x => simp [googleOff, first]
   have none_ : cands w req = [] := by
     simp only [cands, List.flatMap_eq_nil_iff]
     intro r mem
-    simp [shut, googleStopped, onlyGoogle r mem, found]
+    simp [shut, googleStopped, onlyGoogle r mem, isOff]
   have anyGoogle : (openRoutes req).any (google ·.provider) = true := by
     obtain ⟨r, mem⟩ := List.exists_mem_of_ne_nil _ someRoute
     exact List.any_eq_true.mpr ⟨r, mem, onlyGoogle r mem⟩
   refine ⟨held, ?_⟩
   simp [choose, picks, offered, readyCands, waits, none_, best, refusal, anyGoogle, found]
 
-theorem google_off_answers_disabled {w now req} (off : ∃ h ∈ w.holds, h.lasting = true)
+theorem google_off_answers_disabled {w now req} (off : ∃ h ∈ w.holds, h.lasting = true ∧ h.id ∉ w.refused)
     (onlyGoogle : ∀ r ∈ openRoutes req, google r.provider = true) (someRoute : openRoutes req ≠ [])
     (matched : unmatched w req = none) :
     ∃ held retry primary, answer w now req = .disabled held retry primary := by
@@ -1262,50 +1304,66 @@ theorem refused_google_login_keeps_google_off {id} (isGoogle : googleId id = tru
     have here := kept x List.mem_cons_self
     have off' : GoogleOff (step s x.1 x.2).1 := by
       by_cases enable_ : x.2 = .call .full .enableGoogle
-      · obtain ⟨_, _, _, waits⟩ := enable_google_waits_for_a_refused_login (now := x.1) refused isGoogle
+      · obtain ⟨_, waits⟩ := enable_google_waits_for_a_refused_login (now := x.1) refused isGoogle
         rw [enable_, waits]
         exact off
       · exact google_stays_off off enable_
     exact ih _ off' (refusal_stays refused here.1 here.2) fun y mem => kept y (List.mem_cons_of_mem _ mem)
 
-theorem only_an_unconfirmed_marker_is_never_signed_in (m token) :
-    signOf m token = .never ↔ m = .unconfirmed := by
+theorem never_signed_in_means_no_record_and_no_token (m token) :
+    signOf m token = .never ↔ m = .unconfirmed ∧ token = .absent := by
   cases m <;> cases token <;> simp [signOf]
 
-theorem a_confirmed_login_without_its_token_is_signed_out : signOf .confirmed false = .out := rfl
+theorem signed_in_means_record_and_token (m token) :
+    signOf m token = .on ↔ m = .confirmed ∧ token = .present := by
+  cases m <;> cases token <;> simp [signOf]
+
+theorem an_unrecorded_token_is_signed_out : signOf .unconfirmed .present = .out := rfl
 
 theorem an_unreadable_marker_is_signed_out (token) : signOf .unreadable token = .out := by
   cases token <;> rfl
 
-theorem needsSignIn_of_mem {w : World} {x} (mem : x ∈ w.pool) (out : signedOut x = true) :
-    ∃ y ∈ w.pool, signedOut y = true ∧ needsSignIn w = some y.id := by
-  unfold needsSignIn
-  cases first : w.pool.find? signedOut with
-  | none => exact absurd out (List.find?_eq_none.mp first x mem)
-  | some y => exact ⟨y, List.mem_of_find?_eq_some first, List.find?_some first, rfl⟩
+def NeedsSignIn (w : World) (x : Cred) : Prop := refusedLogin w x = true ∨ signedOut x = true
 
-theorem signed_out_google_login_stops_google {s now e t c f p n x}
-    (mem : x ∈ (step s now e).1.pool) (out : signedOut x = true)
+theorem needsSignIn_of_mem {w : World} {x} (mem : x ∈ w.pool) (needs : NeedsSignIn w x) :
+    ∃ y ∈ w.pool, NeedsSignIn w y ∧ needsSignIn w = some y.id := by
+  unfold needsSignIn
+  cases refused : w.pool.find? (refusedLogin w) with
+  | some y => exact ⟨y, List.mem_of_find?_eq_some refused, .inl (List.find?_some refused), rfl⟩
+  | none =>
+    cases out : w.pool.find? signedOut with
+    | some y => exact ⟨y, List.mem_of_find?_eq_some out, .inr (List.find?_some out), rfl⟩
+    | none =>
+      rcases needs with needs | needs
+      · exact absurd needs (List.find?_eq_none.mp refused x mem)
+      · exact absurd needs (List.find?_eq_none.mp out x mem)
+
+theorem login_needing_sign_in_stops_google {s now e t c f p n x}
+    (mem : x ∈ (step s now e).1.pool) (needs : NeedsSignIn (step s now e).1.toWorld x)
     (h : Output.reply t (.give c f p n) ∈ (step s now e).2) : google c.cred.provider = false := by
   have ⟨_, serves⟩ := every_login_handed_out_is_ready h
   refine Bool.eq_false_iff.mpr fun isGoogle => ?_
   have open_ := (serves.google (serves.provider ▸ isGoogle)).2
-  obtain ⟨y, _, _, found⟩ := needsSignIn_of_mem (w := (step s now e).1.toWorld) mem out
+  obtain ⟨y, _, _, found⟩ := needsSignIn_of_mem (w := (step s now e).1.toWorld) mem needs
   rw [found] at open_
   simp at open_
+
+theorem signed_out_google_login_stops_google {s now e t c f p n x}
+    (mem : x ∈ (step s now e).1.pool) (out : signedOut x = true)
+    (h : Output.reply t (.give c f p n) ∈ (step s now e).2) : google c.cred.provider = false :=
+  login_needing_sign_in_stops_google mem (.inr out) h
 
 theorem signed_out_login_is_never_handed_out {s now e t c f p n}
     (h : Output.reply t (.give c f p n) ∈ (step s now e).2) : c.cred.sign = .on := by
   have ⟨_, serves⟩ := every_login_handed_out_is_ready h
   simpa [Cred.signed] using (serves_not_refused serves).2.1
 
-theorem signed_out_google_login_answers_needs_sign_in {w now req x}
-    (mem : x ∈ w.pool) (out : signedOut x = true) (noHold : googleOff w = none)
-    (onlyGoogle : ∀ r ∈ openRoutes req, google r.provider = true) (someRoute : openRoutes req ≠ [])
-    (matched : unmatched w req = none) (single : ordered req.only = false) :
-    ∃ y ∈ w.pool, signedOut y = true ∧ answer w now req = .signIn y.id := by
-  obtain ⟨y, inPool, isOut, found⟩ := needsSignIn_of_mem mem out
-  refine ⟨y, inPool, isOut, ?_⟩
+theorem choose_needs_sign_in {w now req x}
+    (mem : x ∈ w.pool) (needs : NeedsSignIn w x) (noHold : disabledOff w = none)
+    (onlyGoogle : ∀ r ∈ openRoutes req, google r.provider = true) (someRoute : openRoutes req ≠ []) :
+    ∃ y ∈ w.pool, NeedsSignIn w y ∧ needsSignIn w = some y.id ∧ choose w now req = .signIn y.id := by
+  obtain ⟨y, inPool, isOut, found⟩ := needsSignIn_of_mem mem needs
+  refine ⟨y, inPool, isOut, found, ?_⟩
   have none_ : cands w req = [] := by
     simp only [cands, List.flatMap_eq_nil_iff]
     intro r asked
@@ -1313,8 +1371,28 @@ theorem signed_out_google_login_answers_needs_sign_in {w now req x}
   have anyGoogle : (openRoutes req).any (google ·.provider) = true := by
     obtain ⟨r, asked⟩ := List.exists_mem_of_ne_nil _ someRoute
     exact List.any_eq_true.mpr ⟨r, asked, onlyGoogle r asked⟩
-  simp [answer, matched, single, choose, picks, offered, readyCands, waits, none_, best, refusal, anyGoogle,
-    noHold, found]
+  simp [choose, picks, offered, readyCands, waits, none_, best, refusal, anyGoogle, noHold, found]
+
+theorem sign_in_is_named_whatever_only_says {w now req x}
+    (mem : x ∈ w.pool) (needs : NeedsSignIn w x) (noHold : disabledOff w = none)
+    (onlyGoogle : ∀ r ∈ openRoutes req, google r.provider = true) (someRoute : openRoutes req ≠ [])
+    (matched : unmatched w req = none) :
+    ∃ y ∈ w.pool, NeedsSignIn w y ∧ answer w now req = .signIn y.id := by
+  simp only [answer, matched]
+  split
+  · rename_i isList
+    cases list : order req.only with
+    | nil =>
+      have some_ : req.only ≠ "" := fun empty => by
+        rw [empty] at isList
+        exact absurd isList (by decide)
+      simp [unmatched, wanted, some_, isList, list] at matched
+    | cons id rest =>
+      obtain ⟨y, inPool, isOut, _, eq⟩ :=
+        choose_needs_sign_in (now := now) (req := { req with only := id }) mem needs noHold onlyGoogle someRoute
+      exact ⟨y, inPool, isOut, by simp [walk, eq]⟩
+  · obtain ⟨y, inPool, isOut, _, eq⟩ := choose_needs_sign_in (now := now) mem needs noHold onlyGoogle someRoute
+    exact ⟨y, inPool, isOut, eq⟩
 
 theorem mem_pickOrder {x : Cred} : ∀ (names : List String) (pool : List Cred), x ∈ pool → x ∈ pickOrder names pool := by
   intro names
@@ -1446,24 +1524,24 @@ theorem listed_login_is_stored {w req} : ∀ d ∈ listed w req, d.cred ∈ w.po
   obtain ⟨_, _, x, ⟨inside, ⟨provider, _⟩, _⟩, rfl⟩ := mem
   exact ⟨List.fst_mem_of_mem_zipIdx inside, provider⟩
 
-theorem never_signed_in_login_stops_nothing {w : World} (none_ : ∀ x ∈ w.pool, x.sign ≠ .out) :
-    needsSignIn w = none := by
-  simp only [needsSignIn, Option.map_eq_none_iff, List.find?_eq_none]
-  intro x mem
-  simp [signedOut, none_ x mem]
+theorem never_signed_in_login_stops_nothing {w : World} (none_ : ∀ x ∈ w.pool, x.sign ≠ .out)
+    (kept : ∀ x ∈ w.pool, refusedLogin w x = false) : needsSignIn w = none := by
+  simp only [needsSignIn, Option.map_eq_none_iff, Option.or_eq_none_iff, List.find?_eq_none]
+  exact ⟨fun x mem => by simp [kept x mem], fun x mem => by simp [signedOut, none_ x mem]⟩
 
 theorem never_signed_in_login_is_skipped {w now req} {c : Cand} (asked : c.route ∈ req.routes)
     (notExcluded : excluded req c.route = false) (stored : c.cred ∈ w.pool)
     (provider : c.cred.provider = c.route.provider) (admitted : admits w req.only c.cred = true)
     (ready : loginState w now c.route.model c.cred = .ready) (on : googleOff w = none)
-    (others : ∀ x ∈ w.pool, google x.provider = true → x ≠ c.cred → x.sign = .never) :
+    (others : ∀ x ∈ w.pool, google x.provider = true → x ≠ c.cred → x.sign = .never)
+    (kept : ∀ x ∈ w.pool, refusedLogin w x = false) :
     ∃ d f p n, choose w now req = .give d f p n ∧ d.cred.sign = .on := by
   have signedIn : c.cred.sign = .on := by simpa [Cred.signed] using (ready_usable ready).1
   have noneOut : needsSignIn w = none ∨ google c.route.provider = false := by
     by_cases isGoogle : google c.route.provider = true
     · refine .inl ?_
-      simp only [needsSignIn, Option.map_eq_none_iff, List.find?_eq_none]
-      intro x mem out
+      simp only [needsSignIn, Option.map_eq_none_iff, Option.or_eq_none_iff, List.find?_eq_none]
+      refine ⟨fun x mem => by simp [kept x mem], fun x mem out => ?_⟩
       simp only [signedOut, Bool.and_eq_true, beq_iff_eq] at out
       by_cases same : x = c.cred
       · rw [same, signedIn] at out

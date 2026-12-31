@@ -5,6 +5,7 @@ import json
 import os
 import pty
 import select
+import shutil
 import signal
 import socket
 import ssl
@@ -663,6 +664,7 @@ def test_unfinished_and_acp_filtering(bin_path, tmp_dir):
         f.write("unfin\nacp1\ngood\n")
     with open(os.path.join(sdir, "auth.json"), "w") as f:
         json.dump({"acp1": {"type": "acp", "provider": "antigravity-acp"}}, f)
+    acp_seed(os.path.join(sdir, "antigravity"), "acp1", signed=False, token=False)
 
     env = {"AUTH_ROUTER_STATE_DIR": sdir}
     r1 = json.loads(run_cmd(bin_path, ["--direct", "token", "anthropic", "claude-opus-5-5", "--json"], env=env).stdout)
@@ -693,9 +695,12 @@ def acp_seed(root, name, email=None, signed=True, token=True):
         marker["email"] = email
     with open(os.path.join(d, "crest-login.json"), "w") as f:
         json.dump(marker, f)
+    path = os.path.join(d, "antigravity-cli", "antigravity-oauth-token")
     if token:
-        with open(os.path.join(d, "antigravity-cli", "antigravity-oauth-token"), "w") as f:
+        with open(path, "w") as f:
             json.dump({"token": {"access_token": f"agy-acc-{name}", "refresh_token": f"agy-ref-{name}"}}, f)
+    elif os.path.exists(path):
+        os.remove(path)
     return d
 
 
@@ -733,7 +738,7 @@ def test_acp_multi_instance(bin_path, tmp_dir):
         f.write("\n".join(names) + "\n")
     acp_seed(root, "agy1", email="agy1@example.com")
     acp_seed(root, "agy2", email=None)
-    acp_seed(root, "agy4", signed=False)
+    acp_seed(root, "agy4", signed=False, token=False)
     env = {"AUTH_ROUTER_STATE_DIR": sdir, "AUTH_ROUTER_ACP_DIR": root}
 
     def tok():
@@ -817,7 +822,7 @@ def test_acp_multi_instance(bin_path, tmp_dir):
         n = json.loads(np.stdout)
         assert n["ok"] is False and n["reason"] == "not_signed_in" and n["provider"] == "antigravity-acp", n
         assert "no signed-in antigravity-acp account" in n["error"] and n["retry"] == 0, n
-    print("PASS antigravity-acp multi-instance select/rotate/cool/held/not-signed-in")
+    print("PASS antigravity-acp multi-instance select/rotate/cool/held; a never-signed-in account is skipped")
 
 
 def test_acp_signed_out(bin_path, tmp_dir, stops):
@@ -841,7 +846,7 @@ def test_acp_signed_out(bin_path, tmp_dir, stops):
     order("agy3", "agy4", "agy1")
     acp_seed(root, "agy1")
     sign_out()
-    acp_seed(root, "agy4", signed=False)
+    acp_seed(root, "agy4", signed=False, token=False)
     env = {"AUTH_ROUTER_STATE_DIR": sdir, "AUTH_ROUTER_ACP_DIR": root}
 
     def tok(*more):
@@ -856,7 +861,7 @@ def test_acp_signed_out(bin_path, tmp_dir, stops):
         return
 
     def stopped(reply):
-        assert reply["ok"] is False and "antigravity-acp:agy3 needs sign-in" in reply["error"], reply
+        assert reply["ok"] is False and "antigravity-acp:agy3: needs sign-in" in reply["error"], reply
         assert "agy1" not in json.dumps(reply), reply
 
     def wire():
@@ -864,7 +869,7 @@ def test_acp_signed_out(bin_path, tmp_dir, stops):
         return json.loads(p.stdout)
 
     n = wire()
-    assert n["reason"] == "needs_sign_in" and n["held_id"] == "antigravity-acp:agy3" and n["retry"] == 0, n
+    assert n["reason"] == "sign_in" and n["held_id"] == "antigravity-acp:agy3" and n["retry"] == 0, n
     stopped(tok())
     for names in (("agy1", "agy4", "agy3"), ("agy4", "agy1", "agy3")):
         order(*names)
@@ -875,8 +880,10 @@ def test_acp_signed_out(bin_path, tmp_dir, stops):
     assert fb["login"] == "a1" and fb["is_fallback"] is True, fb
     st = json.loads(run_cmd(bin_path, ["--direct", "json", "status"], env=env).stdout)
     health = {c["name"]: c["health"] for c in st["credentials"]}
-    assert health["agy3"] == "needs sign-in" and health["agy1"].startswith("stopped, until: antigravity-acp:agy3"), health
-    run_cmd(bin_path, ["--direct", "enable", "google"], env=env)
+    assert health["agy3"] == "needs sign-in (all Google accounts are stopped)", health
+    assert health["agy1"] == "stopped: antigravity-acp:agy3 needs sign-in", health
+    p = run_cmd(bin_path, ["--direct", "enable", "google"], env=env, check=False)
+    assert p.returncode != 0 and "auth-router remove agy3" in p.stderr, p
     stopped(tok())
 
     sock = os.path.join(tmp_dir, "acp_out.sock")
@@ -888,13 +895,13 @@ def test_acp_signed_out(bin_path, tmp_dir, stops):
         wait_for_daemon(bin_path, sock, env)
         ask = {"v": 1, "op": "token", "provider": "antigravity-acp", "model": "gemini-4-neon"}
         r = unix_rpc_raw(sock, json.dumps(ask))
-        assert r["ok"] is False and r["reason"] == "needs_sign_in", r
+        assert r["ok"] is False and r["reason"] == "sign_in", r
         acp_seed(root, "agy3", email="agy3@example.com")
         r = unix_rpc_raw(sock, json.dumps(ask))
         assert r["ok"] is True and r["login"] == "agy1", r
         sign_out()
         r = unix_rpc_raw(sock, json.dumps(ask))
-        assert r["ok"] is False and r["reason"] == "needs_sign_in", r
+        assert r["ok"] is False and r["reason"] == "sign_in", r
         assert unix_rpc_raw(sock, json.dumps({"v": 1, "op": "remove", "name": "agy3"}))["ok"] is True
         r = unix_rpc_raw(sock, json.dumps(ask))
         assert r["ok"] is True and r["login"] == "agy1", r
@@ -2462,7 +2469,7 @@ def atop_seed_history(path):
 
 def start_fake_quota_daemon(sock_path, payload, holds=None):
     state = {"quota": 0}
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv = Listener(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(sock_path)
     srv.listen(8)
     body = payload if isinstance(payload, bytes) else (json.dumps(payload) + "\n").encode()
@@ -2860,7 +2867,7 @@ def test_acp_order(bin_path, tmp_dir):
     assert last["reason"] == "disabled" and last["held_id"] == "antigravity-acp:agy1", last
     with open(os.path.join(sdir, "limits"), "w") as f:
         f.write("")
-    acp_seed(root, "agy2", signed=False)
+    acp_seed(root, "agy2", signed=False, token=False)
     unsigned = run_cmd(bin_path, ["--direct", "token", "antigravity-acp", "gemini-4-neon", "--json", "--only", order], env=env, check=False)
     assert unsigned.returncode == 1 and "no signed-in antigravity-acp account" in unsigned.stderr and "agy1" not in unsigned.stdout, unsigned
     acp_seed(root, "agy2")
@@ -3213,6 +3220,657 @@ def test_stencil_oauth_quota_and_restricted(bin_path, tmp_dir):
     print("PASS stencil oauth login + PKCE/state + port fallback + refresh/invalid_scope/rotation + quota + restricted sealing")
 
 
+def test_acp_signed_out_stops_google(bin_path, tmp_dir):
+    creds = {n: {"provider": "antigravity-acp", "type": "acp"} for n in ("agy3", "agy1", "agy2")}
+    creds["ag1"] = {"provider": "google-antigravity", "type": "oauth", "access": "old-ag1", "refresh": "ref-ag1", "expires": FAR}
+    creds["k"] = {"provider": "anthropic", "type": "api_key", "key": "sk-claude"}
+    victim = "antigravity-acp:agy3"
+    for daemon in (True, False):
+        for state in ("signed_out", "no_files", "bad_marker", "unrecorded_token"):
+            r = FakeRouter(bin_path, tmp_dir, f"signed_out_{state}", daemon, creds=creds)
+            try:
+                root = os.path.join(r.root, "acp")
+                for n in ("agy1", "agy2"):
+                    acp_seed(root, n, email=f"{n}@example.com")
+
+                def break_agy3():
+                    if state == "signed_out":
+                        acp_seed(root, "agy3", email="agy3@example.com", token=False)
+                    elif state == "no_files":
+                        shutil.rmtree(os.path.join(root, "agy3"), ignore_errors=True)
+                    elif state == "bad_marker":
+                        d = acp_seed(root, "agy3", token=False)
+                        with open(os.path.join(d, "crest-login.json"), "w") as f:
+                            f.write("{")
+                    else:
+                        acp_seed(root, "agy3", signed=False)
+
+                def stopped():
+                    for provider, extra in (("antigravity-acp", ()), ("antigravity-acp", ("--prefer", "agy1")),
+                                            ("antigravity-acp", ("--top", "agy1")), ("antigravity-acp", ("--rotate-from", "agy3")),
+                                            ("antigravity-acp", ("--only", "antigravity-acp:agy1")),
+                                            ("antigravity-acp", ("--only", f"{victim},antigravity-acp:agy1")),
+                                            ("antigravity-acp", ("--only", f"antigravity-acp:agy1,{victim}")),
+                                            ("google-antigravity", ())):
+                        got = r.ask(provider, *extra)
+                        assert got["ok"] is False and f"{victim}: needs sign-in" in got["error"], (state, provider, extra, got)
+                        assert "acp_dir" not in json.dumps(got) and "old-" not in json.dumps(got), got
+                    raw = json.loads(r.cli("json", "token", "antigravity-acp", "gemini", check=False).stdout)
+                    assert raw["reason"] == "sign_in" and raw["held_id"] == victim, raw
+                    got = json.loads(r.cli("route", "antigravity-acp:gemini", "anthropic:claude", "--json").stdout)
+                    assert got["login_id"] == "k" and got["key"] == "sk-claude", got
+                    health = r.health()
+                    assert health["agy3"] == "needs sign-in (all Google accounts are stopped)", (state, health)
+                    for n in ("agy1", "agy2", "ag1"):
+                        assert health[n] == f"stopped: {victim} needs sign-in", (state, health)
+                    assert health["k"] == "ready", health
+                    p = r.cli("enable", "google", check=False)
+                    assert p.returncode != 0, p
+                    for part in (victim, "auth-router login antigravity-acp agy3", "auth-router remove agy3"):
+                        assert part in p.stderr, p.stderr
+
+                break_agy3()
+                stopped()
+                acp_seed(root, "agy3", email="agy3@example.com")
+                assert r.ask("antigravity-acp")["login_id"] == "agy3"
+                assert r.ask("google-antigravity")["login_id"] == "ag1"
+                break_agy3()
+                stopped()
+                r.cli("remove", "agy3")
+                assert r.ask("antigravity-acp")["login_id"] == "agy1"
+                assert r.ask("google-antigravity")["login_id"] == "ag1"
+                assert set(r.health().values()) == {"ready"}, r.health()
+            finally:
+                r.close()
+    print("PASS a signed-out antigravity-acp account stops every Google login until it is signed in again or removed")
+
+
+class Listener(socket.socket):
+    def close(self):
+        if self.fileno() >= 0:
+            self.shutdown(socket.SHUT_RDWR)
+        super().close()
+
+
+def start_refusing_token_server():
+    state = {"plan": {}, "hits": [], "gates": {}, "arrived": threading.Event(), "gate": threading.Event()}
+    state["gate"].set()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+            if body.startswith("{"):
+                ref = json.loads(body)["refresh_token"]
+            else:
+                ref = dict(p.split("=", 1) for p in body.split("&"))["refresh_token"]
+            state["hits"].append(ref)
+            state["arrived"].set()
+            state["gates"].get(ref, state["gate"]).wait(10)
+            status = state["plan"].get(ref, 200)
+            reply = {
+                200: {"access_token": f"new-{ref}", "refresh_token": f"next-{ref}", "expires_in": 3600},
+                400: {"error": "invalid_grant", "error_description": "Refresh token not found or invalid"},
+                500: {"error": "server_error"},
+            }[status]
+            data = json.dumps(reply).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, state
+
+
+class FakeRouter:
+    def __init__(self, bin_path, tmp_dir, name, daemon, logins=(), creds=None, bg=False):
+        self.bin = bin_path
+        self.root = os.path.join(tmp_dir, f"{name}_{'daemon' if daemon else 'direct'}")
+        self.state = os.path.join(self.root, "state")
+        os.makedirs(self.state, mode=0o700)
+        self.server, self.token = start_refusing_token_server()
+        url = f"http://127.0.0.1:{self.server.server_port}/token"
+        self.env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": self.root,
+            "AUTH_ROUTER_STATE_DIR": self.state,
+            "AUTH_ROUTER_ACP_DIR": os.path.join(self.root, "acp"),
+            "CREST_AUTH_TOKEN_URL": url,
+            "CODEX_OAUTH_TOKEN_URL": url,
+            "GOOGLE_OAUTH_TOKEN_URL": url,
+            "AUTH_ROUTER_BG_CHECK_MS": "50",
+        }
+        for login, expires in logins:
+            self.write_login(login, f"ref-{login}", expires)
+        if creds:
+            with open(os.path.join(self.state, "auth.json"), "w") as f:
+                json.dump(creds, f)
+        self.proc = None
+        self.sock = os.path.join(self.root, "s.sock")
+        if daemon:
+            args = [bin_path, "daemon", "--socket", self.sock] + ([] if bg else ["--no-bg-refresh"])
+            self.proc = subprocess.Popen(args, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            wait_for_daemon(bin_path, self.sock, self.env)
+
+    def write_login(self, login, refresh, expires):
+        path = os.path.join(self.state, "logins")
+        rows = {}
+        if os.path.exists(path):
+            with open(path) as f:
+                rows = {r.split("\t")[0]: r for r in f.read().splitlines() if r}
+        rows[login] = f"{login}\told-{login}\t{refresh}\t{expires}\t0\t"
+        with open(path, "w") as f:
+            f.write("\n".join(rows.values()) + "\n")
+
+    def args(self, args):
+        return (["--socket", self.sock] if self.proc else ["--direct"]) + args
+
+    def cli(self, *args, check=True):
+        return run_cmd(self.bin, self.args(list(args)), env=self.env, check=check)
+
+    def forget(self, cred_id):
+        got = unix_rpc_raw(self.sock, json.dumps({"v": 1, "op": "forget", "id": cred_id}))
+        assert got["ok"], got
+
+    def ask(self, provider, *args):
+        p = self.cli("token", provider, "--json", *args, check=False)
+        if p.stdout.strip():
+            return json.loads(p.stdout)
+        return {"ok": False, "error": p.stderr}
+
+    def start_ask(self, provider, *args):
+        return subprocess.Popen(
+            [self.bin] + self.args(["token", provider, "--json", *args]),
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+
+    def finish_ask(self, p):
+        out, err = p.communicate(timeout=10)
+        return json.loads(out) if out.strip() else {"ok": False, "error": err}
+
+    def health(self):
+        rows = [r.split("\t") for r in self.cli("status").stdout.splitlines()]
+        return {r[0]: r[3] for r in rows if r[0] != "hold"}
+
+    def close(self):
+        if self.proc:
+            self.proc.terminate()
+            self.proc.wait(timeout=10)
+        self.server.shutdown()
+        self.server.server_close()
+
+
+FAR = 9999999999999
+
+
+def test_disabled_during_renewal_not_handed_out(bin_path, tmp_dir):
+    for daemon in (True, False):
+        for spare in (False, True):
+            logins = [("a", 1000)] + ([("b", FAR)] if spare else [])
+            r = FakeRouter(bin_path, tmp_dir, f"disabled_inflight_{spare}", daemon, logins=logins)
+            try:
+                r.token["gate"].clear()
+                waiters = [r.start_ask("anthropic") for _ in range(2 if daemon else 1)]
+                assert r.token["arrived"].wait(5)
+                time.sleep(0.2)
+                r.cli("cool", "anthropic:a", "1h", "--reason", "disabled")
+                r.token["gate"].set()
+                for w in waiters:
+                    got = r.finish_ask(w)
+                    assert "new-ref-a" not in json.dumps(got) and "old-a" not in json.dumps(got), got
+                    if spare:
+                        assert (got["login_id"], got["access"]) == ("b", "old-b"), got
+                    else:
+                        assert got["http_status"] == 429 and got["login_id"] == "", got
+                assert r.token["hits"] == ["ref-a"], r.token["hits"]
+            finally:
+                r.token["gate"].set()
+                r.close()
+    print("PASS login disabled while its renewal is in flight is not handed to the waiting caller")
+
+
+def test_only_bare_id_never_another(bin_path, tmp_dir):
+    creds = {
+        "deepseek": {"provider": "deepseek", "type": "api_key", "key": "sk-main"},
+        "other": {"provider": "deepseek", "type": "api_key", "key": "sk-other"},
+        "x1": {"provider": "xai", "type": "api_key", "key": "sk-x1"},
+    }
+    for daemon in (True, False):
+        r = FakeRouter(bin_path, tmp_dir, "only_bare", daemon, creds=creds)
+        try:
+            got = r.ask("deepseek", "--only", "deepseek", "--prefer", "other")
+            assert (got["login_id"], got["key"]) == ("deepseek", "sk-main"), got
+            got = r.ask("xai", "--only", "xai")
+            assert got["ok"] is False and "--only" in got["error"] and "sk-x1" not in json.dumps(got), got
+            r.cli("cool", "deepseek", "10m")
+            got = r.ask("deepseek", "--only", "deepseek")
+            assert got["http_status"] == 429 and got["login_id"] == "" and "sk-other" not in json.dumps(got), got
+            assert r.ask("deepseek")["key"] == "sk-other"
+        finally:
+            r.close()
+    print("PASS --only with a bare id gives that login or none")
+
+
+def test_invalid_grant_sets_login_aside(bin_path, tmp_dir):
+    codex = {
+        n: {"provider": "openai-codex", "type": "oauth", "access": f"old-{n}", "refresh": f"ref-{n}", "expires": e}
+        for n, e in (("c1", 1000), ("c2", FAR))
+    }
+    for daemon in (True, False):
+        r = FakeRouter(bin_path, tmp_dir, "set_aside", daemon, logins=[("dead", 1000), ("alive", FAR)], creds=codex)
+        try:
+            r.token["plan"] = {"ref-dead": 400, "ref-c1": 400}
+            r.token["gate"].clear()
+            waiters = [r.start_ask("anthropic") for _ in range(2 if daemon else 1)]
+            assert r.token["arrived"].wait(5)
+            time.sleep(0.2)
+            r.token["gate"].set()
+            for w in waiters:
+                got = r.finish_ask(w)
+                assert (got.get("login_id"), got.get("access")) == ("alive", "old-alive"), got
+            got = r.ask("openai-codex")
+            assert (got.get("login_id"), got.get("access")) == ("c2", "old-c2"), got
+            assert r.ask("anthropic")["login_id"] == "alive"
+            assert r.ask("openai-codex")["login_id"] == "c2"
+            assert r.token["hits"] == ["ref-dead", "ref-c1"], r.token["hits"]
+            health = r.health()
+            assert health["dead"] == health["c1"] == "needs sign-in", health
+            assert health["alive"] == health["c2"] == "ready", health
+            got = r.ask("anthropic", "--only", "anthropic:dead")
+            assert got["http_status"] == 404 and got["login_id"] == "", got
+            got = r.ask("anthropic", "--only", "anthropic:dead,anthropic:alive")
+            assert got["login_id"] == "alive" and got["is_fallback"], got
+
+            r.write_login("dead", "ref-again", 1000)
+            assert r.health()["dead"] == "ready"
+            got = r.ask("anthropic")
+            assert (got.get("login_id"), got.get("access")) == ("dead", "new-ref-again"), (daemon, got, r.token["hits"])
+
+            if daemon:
+                r.forget("openai-codex:c1")
+                assert r.health()["c1"] == "ready"
+                assert r.ask("openai-codex")["login_id"] == "c2"
+                assert r.token["hits"][-1] == "ref-c1" and r.health()["c1"] == "needs sign-in"
+        finally:
+            r.token["gate"].set()
+            r.close()
+
+        r = FakeRouter(bin_path, tmp_dir, "set_aside_all", daemon, logins=[("a", 1000), ("b", 1000)])
+        try:
+            r.token["plan"] = {"ref-a": 500}
+            assert not r.ask("anthropic")["ok"]
+            assert not r.ask("anthropic")["ok"]
+            assert r.token["hits"] == ["ref-a", "ref-a"] and r.health()["a"] == "ready"
+            r.token["plan"] = {"ref-a": 400, "ref-b": 400}
+            got = r.ask("anthropic")
+            assert got["http_status"] == 404 and got["login_id"] == "", got
+            assert r.token["hits"][2:] == ["ref-a", "ref-b"], r.token["hits"]
+            assert r.health() == {"a": "needs sign-in", "b": "needs sign-in"}, r.health()
+        finally:
+            r.close()
+
+    r = FakeRouter(bin_path, tmp_dir, "set_aside_bg", True, logins=[("a", FAR)], bg=True)
+    try:
+        r.token["plan"] = {"ref-a": 400}
+        r.write_login("a", "ref-a", 1000)
+        deadline = time.time() + 30
+        while r.health()["a"] != "needs sign-in":
+            assert time.time() < deadline, r.token["hits"]
+            time.sleep(0.05)
+        assert r.token["hits"] == ["ref-a"], r.token["hits"]
+        time.sleep(0.5)
+        assert r.token["hits"] == ["ref-a"], r.token["hits"]
+    finally:
+        r.close()
+    print("PASS invalid_grant sets a Claude/Codex login aside, moves on, and status says it needs a sign-in")
+
+
+def test_google_invalid_grant_stops(bin_path, tmp_dir):
+    creds = {
+        "g1": {"provider": "google-antigravity", "type": "oauth", "access": "old-g1", "refresh": "ref-g1", "expires": 1000},
+        "g2": {"provider": "google-antigravity", "type": "oauth", "access": "old-g2", "refresh": "ref-g2", "expires": FAR},
+        "g3": {"provider": "google-gemini-cli", "type": "oauth", "access": "old-g3", "refresh": "ref-g3", "expires": FAR},
+        "agy2": {"provider": "antigravity-acp", "type": "acp"},
+        "k": {"provider": "anthropic", "type": "api_key", "key": "sk-claude"},
+    }
+    chain = ["google-antigravity:gemini", "anthropic:claude", "--json"]
+
+    def stopped(r, got):
+        text = json.dumps(got)
+        assert got["ok"] is False and "invalid_grant" in got["error"], got
+        assert not any(t in text for t in ("old-g2", "old-g3", "acp_dir")), got
+
+    for daemon in (True, False):
+        r = FakeRouter(bin_path, tmp_dir, "google_refused", daemon, creds=creds)
+        try:
+            acp_seed(os.path.join(r.root, "acp"), "agy2", email="agy2@example.com")
+            assert r.ask("antigravity-acp")["login_id"] == "agy2"
+            r.token["plan"] = {"ref-g1": 400}
+            r.token["gate"].clear()
+            waiters = [r.start_ask("google-antigravity") for _ in range(2 if daemon else 1)]
+            assert r.token["arrived"].wait(5)
+            time.sleep(0.2)
+            r.token["gate"].set()
+            for w in waiters:
+                stopped(r, r.finish_ask(w))
+            for extra in ((), ("--prefer", "g2"), ("--top", "g2"), ("--rotate-from", "g1"),
+                          ("--only", "google-antigravity:g2"), ("--only", "google-antigravity:g1,google-antigravity:g2")):
+                stopped(r, r.ask("google-antigravity", *extra))
+            stopped(r, r.ask("google-gemini-cli"))
+            stopped(r, r.ask("antigravity-acp"))
+            r.cli("cool", "google-antigravity:g1", "10m")
+            stopped(r, r.ask("google-antigravity"))
+            if daemon:
+                r.forget("google-antigravity:g1")
+                stopped(r, r.ask("google-antigravity"))
+            r.cli("rotate", "google-antigravity")
+            stopped(r, r.ask("google-antigravity"))
+            assert json.loads(r.cli("route", *chain).stdout)["key"] == "sk-claude"
+            assert r.health()["g1"] == "needs sign-in (all Google accounts are stopped)", r.health()
+            assert r.token["hits"] == ["ref-g1"], r.token["hits"]
+            r.cli("remove", "g1")
+            assert r.ask("google-antigravity")["login_id"] == "g2"
+        finally:
+            r.token["gate"].set()
+            r.close()
+
+        both = {n: dict(creds[n], expires=1000) for n in ("g1", "g2")}
+        r = FakeRouter(bin_path, tmp_dir, "google_refused_race", daemon, creds=both)
+        try:
+            r.token["plan"] = {"ref-g1": 400}
+            r.token["gates"] = {"ref-g1": threading.Event(), "ref-g2": threading.Event()}
+            asks = {}
+            for n in ("g2", "g1"):
+                asks[n] = r.start_ask("google-antigravity", "--prefer", n)
+                deadline = time.time() + 5
+                while f"ref-{n}" not in r.token["hits"]:
+                    assert time.time() < deadline, r.token["hits"]
+                    time.sleep(0.02)
+            for n in ("g1", "g2"):
+                r.token["gates"][f"ref-{n}"].set()
+                got = r.finish_ask(asks[n])
+                assert got["ok"] is False and "invalid_grant" in got["error"], got
+                assert "new-ref-g2" not in json.dumps(got), got
+        finally:
+            for gate in r.token["gates"].values():
+                gate.set()
+            r.close()
+
+        r = FakeRouter(bin_path, tmp_dir, "google_refused_chain", daemon, creds=creds)
+        try:
+            acp_seed(os.path.join(r.root, "acp"), "agy2", email="agy2@example.com")
+            r.token["plan"] = {"ref-g1": 400}
+            p = r.cli("route", *chain, check=False)
+            assert p.returncode != 0 and "invalid_grant" in p.stdout + p.stderr, p
+            assert not any(t in p.stdout + p.stderr for t in ("old-g2", "sk-claude")), p
+        finally:
+            r.close()
+    print("PASS a refused Google login stops with an error and never falls through to another Google account")
+
+
+GOOGLE = ("google-antigravity", "google-gemini-cli", "antigravity-acp")
+
+
+GOOGLE_LOGINS = {"google-antigravity": ("ag1", "ag2"), "google-gemini-cli": ("gc1", "gc2"), "antigravity-acp": ("agy1", "agy2")}
+
+
+def google_router(bin_path, tmp_dir, name, daemon):
+    creds = {"k": {"provider": "anthropic", "type": "api_key", "key": "sk-claude"}}
+    for provider, names in GOOGLE_LOGINS.items():
+        for n in names:
+            if provider == "antigravity-acp":
+                creds[n] = {"provider": provider, "type": "acp"}
+            else:
+                creds[n] = {"provider": provider, "type": "oauth", "access": f"old-{n}", "refresh": f"ref-{n}", "expires": FAR}
+    r = FakeRouter(bin_path, tmp_dir, name, daemon, creds=creds)
+    for n in GOOGLE_LOGINS["antigravity-acp"]:
+        acp_seed(os.path.join(r.root, "acp"), n, email=f"{n}@example.com")
+    return r
+
+
+def google_ids():
+    return [f"{provider}:{n}" for provider, names in GOOGLE_LOGINS.items() for n in names]
+
+
+def atop_stopped(r):
+    atop = os.path.join(os.path.dirname(r.bin), "atop")
+    data = json.loads(run_cmd(atop, r.args(["--json"]), env=r.env).stdout)
+    table = run_cmd(atop, r.args(["--once"]), env=r.env).stdout
+    return {a["id"]: a.get("stopped", "") for a in data["accounts"]}, table
+
+
+def assert_google_stopped(r, victim, model):
+    for provider, (first, second) in GOOGLE_LOGINS.items():
+        orders = [(), ("--prefer", second), ("--top", second), ("--rotate-from", first),
+                  ("--only", f"{provider}:{second}"), ("--only", f"{provider}:{first},{provider}:{second}")]
+        for extra in orders:
+            got = r.ask(provider, model, *extra)
+            assert got.get("login_id") == "" and got["http_status"] in (404, 429), (victim, provider, extra, got)
+            assert "old-" not in json.dumps(got) and "acp_dir" not in got, got
+        got = json.loads(r.cli("route", f"{provider}:{model}", "anthropic:claude", "--json").stdout)
+        assert got["login_id"] == "k" and got["key"] == "sk-claude", (victim, provider, got)
+    health = r.health()
+    stopped, table = atop_stopped(r)
+    for cred_id in google_ids():
+        name = cred_id.split(":")[1]
+        assert "stopped" in health[name], (victim, name, health)
+        assert "stopped" in stopped[cred_id], (victim, cred_id, stopped)
+    assert health["k"] == "ready" and stopped["anthropic:k"] == "", (health, stopped)
+    assert table.count("stopped") >= len(google_ids()), table
+
+
+def test_google_single_rule(bin_path, tmp_dir):
+    body = json.dumps({"error": {"code": "model_not_found", "message": "no such model"}})
+    for daemon in (True, False):
+        for provider, (first, second) in GOOGLE_LOGINS.items():
+            victim = f"{provider}:{first}"
+            for kind in ("402", "404", "disabled"):
+                r = google_router(bin_path, tmp_dir, f"single_{provider}_{kind}", daemon)
+                try:
+                    assert r.ask(provider, "gemini")["login_id"] == first
+                    if kind == "402":
+                        r.cli("cool", victim, "gemini", "10m")
+                        r.cli("json", "cool", victim, "gemini", "402")
+                        r.cli("cool", victim, "10m")
+                    elif kind == "404":
+                        r.cli("json", "cool", victim, "gemini", "404", "--body", body)
+                    else:
+                        r.cli("cool", victim, "gemini", "1h", "--reason", "disabled")
+                    assert_google_stopped(r, victim, "gemini")
+                    if kind == "404":
+                        assert r.ask(provider, "other")["login_id"] == first
+                    else:
+                        got = r.ask(provider, "other")
+                        assert got["login_id"] == "" and got["http_status"] == 429, got
+                    if kind == "disabled":
+                        r.cli("enable", "google")
+                        assert r.ask(provider, "gemini")["login_id"] == first
+                    else:
+                        r.cli("add", "google-gemini-cli", "gk", "sk-gk")
+                        got = r.ask("google-gemini-cli", "gemini")
+                        assert (got["login_id"], got["key"]) == ("gk", "sk-gk"), got
+                        assert r.health()["gk"] == "ready"
+                        r.cli("remove", first)
+                        assert r.ask(provider, "gemini")["login_id"] == second
+                finally:
+                    r.close()
+
+        r = google_router(bin_path, tmp_dir, "single_usage", daemon)
+        try:
+            for provider, (first, second) in GOOGLE_LOGINS.items():
+                r.cli("cool", f"{provider}:{first}", "gemini", "10m")
+                assert r.ask(provider, "gemini")["login_id"] == second
+            assert not any("stopped" in h for h in r.health().values()), r.health()
+            assert not any(atop_stopped(r)[0].values())
+        finally:
+            r.close()
+    print("PASS 402, model_not_found and disabled on any Google provider never move to another Google login; a usage limit does")
+
+
+def test_enable_google_keeps_refused_stopped(bin_path, tmp_dir):
+    for daemon in (True, False):
+        for way_out in ("sign_in", "remove"):
+            r = google_router(bin_path, tmp_dir, f"enable_refused_{way_out}", daemon)
+            try:
+                path = os.path.join(r.state, "auth.json")
+
+                def patch(**fields):
+                    with open(path) as f:
+                        creds = json.load(f)
+                    creds["ag1"].update(fields)
+                    with open(path, "w") as f:
+                        json.dump(creds, f)
+
+                patch(expires=1000)
+                acp_seed(os.path.join(r.root, "acp"), "agy2", signed=False, token=False)
+                assert r.health()["agy2"] == "needs sign-in", r.health()
+                r.token["plan"] = {"ref-ag1": 400}
+                got = r.ask("google-antigravity")
+                assert got["ok"] is False and "invalid_grant" in got["error"], got
+                acp_seed(os.path.join(r.root, "acp"), "agy2", email="agy2@example.com")
+                r.cli("cool", "antigravity-acp:agy1", "1h", "--reason", "disabled")
+                p = r.cli("enable", "google", check=False)
+                assert p.returncode != 0, p
+                for part in ("google-antigravity:ag1", "auth-router login google-antigravity ag1", "auth-router remove ag1"):
+                    assert part in p.stderr, p.stderr
+                for provider in GOOGLE:
+                    got = r.ask(provider)
+                    assert not got.get("login_id"), got
+                    assert "old-" not in json.dumps(got) and "acp_dir" not in got, got
+                health = r.health()
+                stopped, table = atop_stopped(r)
+                for cred_id in google_ids():
+                    name = cred_id.split(":")[1]
+                    for text in (health[name], stopped[cred_id]):
+                        assert "stopped" in text or "needs sign-in" in text, (name, text)
+                assert "needs sign-in" in table and "stopped" in table, table
+                atop = os.path.join(os.path.dirname(bin_path), "atop")
+                tv = AtopPty(atop, r.args([]), dict(r.env, TERM="xterm-256color"), 200, 60)
+                assert tv.pump(lambda sc: "stopped" in sc.text() and "needs sign-in" in sc.text(), timeout=20), tv.scr.text()
+                os.write(tv.master, b"q")
+                tv.finish()
+
+                if way_out == "sign_in":
+                    patch(refresh="ref-again", expires=FAR)
+                else:
+                    r.cli("remove", "ag1")
+                got = r.ask("google-antigravity")
+                assert got["login_id"] == "" and got["reason"] == "disabled", got
+                assert r.cli("enable", "google").stdout == "enabled\tantigravity-acp:agy1\n"
+                assert r.ask("antigravity-acp")["login_id"] == "agy1"
+                assert r.ask("google-antigravity")["login_id"] == ("ag1" if way_out == "sign_in" else "ag2")
+                assert set(r.health().values()) == {"ready"}, r.health()
+            finally:
+                r.close()
+    print("PASS enable google refuses while a Google login is refused, naming it and both ways out; status and atop say so")
+
+
+def test_only_unknown_name_is_an_error(bin_path, tmp_dir):
+    creds = {
+        "deepseek": {"provider": "deepseek", "type": "api_key", "key": "sk-main"},
+        "d2": {"provider": "deepseek", "type": "api_key", "key": "sk-d2"},
+        "x1": {"provider": "xai", "type": "api_key", "key": "sk-x1"},
+    }
+    for daemon in (True, False):
+        r = FakeRouter(bin_path, tmp_dir, "only_unknown", daemon, creds=creds)
+        try:
+            for bad in ("d2", "deepsek:d2", "deepseek:d3", "xai:x1", "deepseek:d2,d2", "d2,deepseek:d2", ","):
+                got = r.ask("deepseek", "--only", bad)
+                assert got["ok"] is False and "--only" in got["error"] and "sk-" not in json.dumps(got), (bad, got)
+            for args in (("token", "deepseek", "--only", ""), ("token", "deepseek", "--only"),
+                         ("token", "deepseek", "--only=deepseek:d2"), ("json", "token", "deepseek", "--only"),
+                         ("json", "token", "deepseek", "m", "--only", "d2"),
+                         ("route", "deepseek:m", "--only", "d2"), ("route", "deepseek:m", "--only", "deepsek:d2"),
+                         ("route", "deepseek:m", "--only", ""), ("route", "deepseek:m", "--only=deepseek:d2")):
+                p = r.cli(*args, check=False)
+                assert p.returncode != 0 and "sk-" not in p.stdout + p.stderr, (args, p)
+            assert r.ask("deepseek", "--only", "deepseek:d2")["key"] == "sk-d2"
+            got = json.loads(r.cli("route", "deepseek:m", "--only", "xai:x1", "--json").stdout)
+            assert got["login_id"] == "deepseek", got
+        finally:
+            r.close()
+    print("PASS --only that names no login is an error, never another login")
+
+def test_only_cannot_pass_a_stopped_google_login(bin_path, tmp_dir):
+    creds = {n: {"provider": "antigravity-acp", "type": "acp"} for n in ("agy1", "agy3")}
+    for n, provider in (("ag1", "google-antigravity"), ("ag2", "google-antigravity"), ("gc1", "google-gemini-cli")):
+        creds[n] = {"provider": provider, "type": "oauth", "access": f"old-{n}", "refresh": f"ref-{n}", "expires": FAR}
+    creds["k"] = {"provider": "anthropic", "type": "api_key", "key": "sk-claude"}
+    ids = {n: f"{c['provider']}:{n}" for n, c in creds.items()}
+    asked = [
+        ("antigravity-acp", "agy1"), ("antigravity-acp", "agy1,agy3"), ("antigravity-acp", "agy3,agy1"),
+        ("google-antigravity", "ag2"), ("google-antigravity", "ag2,ag1"), ("google-antigravity", "ag1,ag2"),
+        ("google-gemini-cli", "gc1"),
+    ]
+    for daemon in (True, False):
+        for state in ("signed_out", "unrecorded_token", "refused"):
+            refused = state == "refused"
+            name = "ag1" if refused else "agy3"
+            victim = ids[name]
+            given = dict(creds, ag1=dict(creds["ag1"], expires=1000)) if refused else creds
+            r = FakeRouter(bin_path, tmp_dir, f"only_stopped_{state}", daemon, creds=given)
+            try:
+                root = os.path.join(r.root, "acp")
+                acp_seed(root, "agy1", email="agy1@example.com")
+                acp_seed(root, "agy3", email="agy3@example.com", token=state != "signed_out")
+                if state == "unrecorded_token":
+                    acp_seed(root, "agy3", signed=False)
+                if refused:
+                    r.token["plan"] = {"ref-ag1": 400}
+                    got = r.ask("google-antigravity", "gemini")
+                    assert got["ok"] is False and "invalid_grant" in got["error"], got
+                why = "Google refused this login (invalid_grant), which can mean a ban" if refused else "needs sign-in (signed out)"
+                error = f"{victim}: {why}; no other Google account is used until it is signed in again or removed"
+                want = {"v": 1, "ok": False, "error": error, "reason": "sign_in", "held_id": victim,
+                        "http_status": 404, "retry_ms": 0, "retry": 0}
+                for provider, names in asked:
+                    only = ",".join(ids[n] for n in names.split(","))
+                    p = r.cli("token", provider, "gemini", "--only", only, "--json", check=False)
+                    assert (p.returncode, p.stdout, p.stderr) == (1, "", f"auth-router: {error}\n"), (state, daemon, only, p)
+                    if daemon:
+                        wire = {"v": 1, "op": "token", "provider": provider, "model": "gemini", "only": only}
+                        got = unix_rpc_raw(r.sock, json.dumps(wire))
+                        assert got == want, (state, only, got)
+                got = json.loads(r.cli("route", "antigravity-acp:gemini", "anthropic:claude",
+                                       "--only", ids["agy1"], "--json").stdout)
+                assert (got["login_id"], got["key"]) == ("k", "sk-claude"), (state, got)
+                health = r.health()
+                assert health[name] == "needs sign-in (all Google accounts are stopped)", (state, health)
+                for other in creds:
+                    if other not in (name, "k"):
+                        assert health[other] == f"stopped: {victim} needs sign-in", (state, other, health)
+                p = r.cli("enable", "google", check=False)
+                said = "Google refused this login (invalid_grant)" if refused else "this login needs sign-in (signed out)"
+                assert (p.returncode, p.stderr) == (1, f"auth-router: {victim}: {said}, so Google stays stopped; sign it in again "
+                        f"(auth-router login {creds[name]['provider']} {name}) or remove it (auth-router remove {name})\n"), (state, p)
+                assert r.token["hits"] == (["ref-ag1"] if refused else []), (state, r.token["hits"])
+            finally:
+                r.close()
+    print("PASS --only never passes a signed-out or refused Google login; the answer names the login to sign in")
+
+
+LEAN_GAPS = (
+    (test_invalid_grant_sets_login_aside, "forget does not clear a refused sign-in"),
+    (test_google_invalid_grant_stops, "enable google is still needed after a refused login is removed, and the route that found the refusal falls through to Claude"),
+    (test_google_single_rule, "402 and organisation refusals disable Google until enabled, no atop or status stopped rows for them, API keys stop too"),
+    (test_enable_google_keeps_refused_stopped, "no atop stopped rows, a never signed in login reads ready, and the refusal leaves a hold that enable google ends"),
+    (test_only_unknown_name_is_an_error, "route --only naming a provider outside the chain is an error"),
+)
+
+
+def expect_lean_gap(test, why, bin_path, tmp_dir):
+    try:
+        test(bin_path, tmp_dir)
+    except AssertionError:
+        print(f"NOT YET ON LEAN {test.__name__}: {why}")
+    else:
+        raise AssertionError(f"{test.__name__} passes now; take it out of LEAN_GAPS")
+
+
 def main():
     args = [a for a in sys.argv[1:] if a != "--lean"]
     lean = "--lean" in sys.argv
@@ -3251,7 +3909,14 @@ def main():
         test_quota_and_atop(bin_path, tmp)
         test_atop_tty(bin_path, tmp)
         test_stencil_oauth_quota_and_restricted(bin_path, tmp)
-    print("ALL E2E PASSED")
+        if lean:
+            test_acp_signed_out_stops_google(bin_path, tmp)
+            test_disabled_during_renewal_not_handed_out(bin_path, tmp)
+            test_only_bare_id_never_another(bin_path, tmp)
+            test_only_cannot_pass_a_stopped_google_login(bin_path, tmp)
+            for test, why in LEAN_GAPS:
+                expect_lean_gap(test, why, bin_path, tmp)
+    print(f"E2E PASSED except {len(LEAN_GAPS)} tests NOT YET ON LEAN" if lean else "ALL E2E PASSED")
 
 
 if __name__ == "__main__":
