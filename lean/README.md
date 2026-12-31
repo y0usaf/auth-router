@@ -28,7 +28,7 @@ Routing answers as the C code with its routing fixes (`fix/c-routing-faults`):
 
 It differs on purpose:
 
-- Only a usage limit moves from one Google login to another. The C code also moves when `rotate_from` names the first login or `exclude_provider` names its provider; this code does not. `--only`, `--prefer`, `--top` and the stored order still choose a login.
+- Only a usage limit moves from one Google login to another; `rotate_from` and `exclude_provider` don't. `--only`, `--prefer`, `--top` and the stored order still choose a login.
 - A usage limit reported for a login that holds a disabled hold is kept beside it, and the longer one wins. The C code drops it.
 - No Google token is renewed while Google is stopped. The C daemon renews in the background.
 - Stopping the daemon leaves a running `curl` alone. It keeps the renewal lock until it ends, and whoever renews that login next uses its reply. Replies left on disk are otherwise recorded when the daemon starts.
