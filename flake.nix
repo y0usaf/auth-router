@@ -8,7 +8,7 @@
       flake = false;
     };
     bot-tools = {
-      url = "git+file:///home/y0usaf/dev/sandbox/vm-live-5tasks-20261231/t5-ar-socket/bot-tools-listen?ref=feat/files-listen&rev=f53d3ba8ab41db4ee1b4c8bdcc6a44ecf42a0ddf";
+      url = "git+ssh://forgejo/y0usaf/bot-tools.git?ref=feat/files-listen&rev=f53d3ba8ab41db4ee1b4c8bdcc6a44ecf42a0ddf";
       flake = false;
     };
   };

@@ -9,13 +9,13 @@
         "rev": "f53d3ba8ab41db4ee1b4c8bdcc6a44ecf42a0ddf",
         "revCount": 270,
         "type": "git",
-        "url": "file:///home/y0usaf/dev/sandbox/vm-live-5tasks-20261231/t5-ar-socket/bot-tools-listen"
+        "url": "ssh://forgejo/y0usaf/bot-tools.git"
       },
       "original": {
         "ref": "feat/files-listen",
         "rev": "f53d3ba8ab41db4ee1b4c8bdcc6a44ecf42a0ddf",
         "type": "git",
-        "url": "file:///home/y0usaf/dev/sandbox/vm-live-5tasks-20261231/t5-ar-socket/bot-tools-listen"
+        "url": "ssh://forgejo/y0usaf/bot-tools.git"
       }
     },
     "martel": {
