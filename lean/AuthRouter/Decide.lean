@@ -1,0 +1,205 @@
+namespace AuthRouter
+
+def acp : String := "antigravity-acp"
+def untilEnabled : Int := 253402300799000
+def maxCooldownMs : Int := 86400000
+
+def googleId (id : String) : Bool := id == acp || id.startsWith (acp ++ ":")
+
+inductive Kind | login | oauth | apiKey | acp
+  deriving DecidableEq, Repr, Inhabited
+
+structure Cred where
+  name : String
+  provider : String
+  id : String
+  kind : Kind
+  signed : Bool := true
+  gen : Nat := 0
+  staleAt : Option Int := none
+  deriving DecidableEq, Repr, Inhabited
+
+inductive HoldKind | cool | reset | disabled
+  deriving DecidableEq, Repr, Inhabited
+
+structure Hold where
+  id : String
+  model : String
+  ends : Int
+  kind : HoldKind
+  deriving DecidableEq, Repr, Inhabited
+
+def Hold.lasting (h : Hold) : Bool := h.kind == .disabled && googleId h.id
+
+structure Miss where
+  id : String
+  model : String
+  deriving DecidableEq, Repr
+
+structure World where
+  pool : List Cred := []
+  holds : List Hold := []
+  missing : List Miss := []
+  refused : List String := []
+
+structure Route where
+  rank : Int
+  provider : String
+  model : String
+  deriving DecidableEq, Repr, Inhabited
+
+structure Req where
+  routes : List Route
+  exclude : String := ""
+  prefer : String := ""
+  top : String := ""
+  rotateFrom : String := ""
+  only : String := ""
+  deriving Repr, Inhabited
+
+structure Cand where
+  route : Route
+  cred : Cred
+  pos : Nat
+  deriving DecidableEq, Repr, Inhabited
+
+inductive Login
+  | signedOut
+  | refused
+  | noModel
+  | held (ends : Int)
+  | ready
+  deriving DecidableEq, Repr
+
+def googleOff (w : World) : Option String := (w.holds.find? Hold.lasting).map (·.id)
+
+def applies (id model : String) (h : Hold) : Bool :=
+  h.id == id && (h.model == "" || h.model == model)
+
+def holdEnd (holds : List Hold) (id model : String) (now : Int) : Int :=
+  holds.foldl (fun m h => if applies id model h && decide (h.ends > now) then max m h.ends else m) 0
+
+def usable (w : World) (c : Cred) : Bool := c.signed && !w.refused.contains c.id
+
+def lacks (w : World) (id model : String) : Bool :=
+  model != "" && w.missing.contains ⟨id, model⟩
+
+def loginState (w : World) (now : Int) (model : String) (c : Cred) : Login :=
+  if !c.signed then .signedOut
+  else if w.refused.contains c.id then .refused
+  else if lacks w c.id model then .noModel
+  else if holdEnd w.holds c.id model now > now then .held (holdEnd w.holds c.id model now)
+  else .ready
+
+def narrows (only provider : String) : Bool :=
+  only == provider || only.startsWith (provider ++ ":")
+
+def admits (only : String) (c : Cred) : Bool :=
+  only == "" || !narrows only c.provider || c.id == only
+
+def excluded (req : Req) (r : Route) : Bool :=
+  req.exclude != "" && r.provider == req.exclude
+
+def shut (w : World) (r : Route) : Bool := r.provider == acp && (googleOff w).isSome
+
+def routeCands (w : World) (req : Req) (r : Route) : List Cand :=
+  (w.pool.zipIdx.filter fun x => x.1.provider == r.provider && usable w x.1 && admits req.only x.1).map
+    fun x => ⟨r, x.1, x.2⟩
+
+def openRoutes (req : Req) : List Route := req.routes.filter fun r => !excluded req r
+
+def cands (w : World) (req : Req) : List Cand :=
+  (openRoutes req).flatMap fun r => if shut w r then [] else routeCands w req r
+
+def bucket (req : Req) (name : String) : Nat :=
+  (if req.prefer != "" && name == req.prefer then 0 else 4) +
+  (if req.top != "" && name == req.top then 0 else 2) +
+  (if req.rotateFrom != "" && name == req.rotateFrom then 1 else 0)
+
+def before (req : Req) (a b : Cand) : Bool :=
+  decide (a.route.rank < b.route.rank ∨ (a.route.rank = b.route.rank ∧
+    (bucket req a.cred.name < bucket req b.cred.name ∨
+      (bucket req a.cred.name = bucket req b.cred.name ∧ a.pos < b.pos))))
+
+def best (req : Req) : List Cand → Option Cand
+  | [] => none
+  | x :: xs => some (xs.foldl (fun m y => if before req y m then y else m) x)
+
+def readyCands (w : World) (now : Int) (req : Req) : List Cand :=
+  (cands w req).filter fun c => loginState w now c.route.model c.cred == .ready
+
+def waits (w : World) (now : Int) (l : List Cand) : List Int :=
+  l.filterMap fun c =>
+    match loginState w now c.route.model c.cred with
+    | .held ends => some (ends - now)
+    | _ => none
+
+def primaryRank (req : Req) : Option Int := ((openRoutes req).map (·.rank)).min?
+
+def primaryWait (w : World) (now : Int) (req : Req) : Int :=
+  ((waits w now ((cands w req).filter fun c => some c.route.rank == primaryRank req)).min?).getD 0
+
+inductive Answer
+  | give (pick : Cand) (fallback : Bool) (primaryRetry : Int) (ready : Nat)
+  | wait (retry : Int) (primaryRetry : Int)
+  | disabled (held : String) (retry : Int) (primaryRetry : Int)
+  | notSignedIn
+  | nothing
+  deriving Repr, DecidableEq, Inhabited
+
+def refusal (w : World) (req : Req) : Answer :=
+  if (openRoutes req).any (·.provider == acp) then
+    match googleOff w with
+    | some held => .disabled held maxCooldownMs 0
+    | none => if (cands w req).any (·.cred.kind == .acp) then .nothing else .notSignedIn
+  else .nothing
+
+def choose (w : World) (now : Int) (req : Req) : Answer :=
+  match best req (readyCands w now req) with
+  | some c =>
+    let fallback := (primaryRank req).any fun p => decide (c.route.rank > p)
+    .give c fallback (if fallback then primaryWait w now req else 0) (readyCands w now req).length
+  | none =>
+    match (waits w now (cands w req)).min? with
+    | some retry => .wait retry (primaryWait w now req)
+    | none => refusal w req
+
+def disabledEnd (holds : List Hold) (id : String) (now : Int) : Int :=
+  holds.foldl (fun m h => if h.kind == .disabled && h.id == id && decide (h.ends > now) then max m h.ends else m) 0
+
+def asFallback (rank : Nat) : Answer → Answer
+  | .give c f p n => .give c (f || decide (rank > 0)) p n
+  | a => a
+
+def sooner (held : Option (Int × Int)) (retry primary : Int) : Int × Int :=
+  match held with
+  | some (r, p) => if retry < r then (retry, primary) else (r, p)
+  | none => (retry, primary)
+
+def primaryOf : Answer → Int
+  | .wait _ p => p
+  | _ => 0
+
+def walk (w : World) (now : Int) (req : Req) : List String → Nat → Option (Int × Int) → Answer
+  | [], _, some (r, p) => .wait r p
+  | [], _, none => .nothing
+  | id :: rest, rank, held =>
+    match choose w now { req with only := id } with
+    | .give c f p n => asFallback rank (.give c f p n)
+    | .disabled h r p => .disabled h r p
+    | a =>
+      if disabledEnd w.holds id now > now then
+        .disabled id (disabledEnd w.holds id now - now) (primaryOf a)
+      else
+        match a with
+        | .wait r p => walk w now req rest (rank + 1) (some (sooner held r p))
+        | a => a
+
+def ordered (only : String) : Bool := only.toList.contains ','
+
+def order (only : String) : List String := (only.splitOn ",").filter (· != "")
+
+def answer (w : World) (now : Int) (req : Req) : Answer :=
+  if ordered req.only then walk w now req (order req.only) 0 none else choose w now req
+
+end AuthRouter

@@ -1,0 +1,9 @@
+name = "authrouter"
+defaultTargets = ["AuthRouter", "parity"]
+
+[[lean_lib]]
+name = "AuthRouter"
+
+[[lean_exe]]
+name = "parity"
+root = "Parity"

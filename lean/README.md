@@ -1,0 +1,22 @@
+# auth-router decision, in Lean
+
+The decision in `src/policy.c`, plus the parts of `src/daemon.c` and `src/store.c` that change what it sees, as one pure state machine: `step state now event` gives the next state and the replies. It is not wired into the daemon.
+
+- `AuthRouter/Decide.lean`: which login may serve a request.
+- `AuthRouter/Machine.lean`: holds, sign-ins, order, token renewal.
+- `AuthRouter/Proofs.lean`: what is proved about both.
+
+Against the C code it differs on purpose in three places:
+
+- A login whose renewal answers `invalid_grant` is set aside until the next sign-in and the request moves to the next ready login.
+- A request that waited for a renewal is decided again, so a hold placed meanwhile applies.
+- `--only` with a bare id such as `deepseek` limits that provider to that login.
+
+```sh
+lake build
+sh parity/build.sh OUT
+python3 parity/decide.py OUT 200000 1
+python3 parity/cli.py OUT 250 1
+python3 parity/refresh.py OUT
+python3 parity/oracle.py OUT
+```
