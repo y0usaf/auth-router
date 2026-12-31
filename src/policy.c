@@ -72,6 +72,15 @@ bool policy_route(const route_req_t *req, policy_res_t *out, char *err, size_t e
     size_t pool_len = req->pool ? req->pool->len : 0;
     const char *disabled_google = NULL;
     bool blocked = false;
+    const char *refused_google = NULL;
+    bool stopped = false;
+    for (size_t j = 0; j < pool_len; j++) {
+        const cred_t *c = &req->pool->items[j];
+        if (c->refused && c->provider && c->id && auth_google_account(c->provider)) {
+            refused_google = c->id;
+            break;
+        }
+    }
     for (size_t i = 0; req->holds && i < req->holds->len; i++) {
         if (req->holds->items[i].until == AUTH_UNTIL_ENABLED) {
             disabled_google = req->holds->items[i].id;
@@ -89,15 +98,19 @@ bool policy_route(const route_req_t *req, policy_res_t *out, char *err, size_t e
                 continue;
             }
         }
+        if (refused_google && auth_google_account(rc->provider)) {
+            stopped = true;
+            continue;
+        }
 
         for (size_t j = 0; j < pool_len; j++) {
             const cred_t *c = &req->pool->items[j];
             if (!c->name || !c->provider || !c->id || !c->kind) continue;
             if (strcmp(c->provider, rc->provider) != 0) continue;
-            if (!c->ready) continue;
+            if (!c->ready || c->refused) continue;
             if (req->only_id && req->only_id[0]) {
                 size_t pl = strlen(c->provider);
-                if (strncmp(req->only_id, c->provider, pl) == 0 && req->only_id[pl] == ':' && strcmp(c->id, req->only_id) != 0) continue;
+                if (strncmp(req->only_id, c->provider, pl) == 0 && (req->only_id[pl] == ':' || req->only_id[pl] == '\0') && strcmp(c->id, req->only_id) != 0) continue;
             }
             if (strcmp(c->kind, "acp") == 0) acp_signed_seen = true;
 
@@ -171,6 +184,9 @@ bool policy_route(const route_req_t *req, policy_res_t *out, char *err, size_t e
             out->retry_s = AUTH_MAX_COOLDOWN_MS / 1000;
             out->acp_unsigned = false;
             snprintf(out->held_id, sizeof(out->held_id), "%s", disabled_google);
+        } else if (stopped && !has_wait) {
+            out->acp_unsigned = false;
+            snprintf(out->refused_id, sizeof(out->refused_id), "%s", refused_google);
         }
     }
 

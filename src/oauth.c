@@ -125,7 +125,23 @@ bool auth_code_parse(const char *heard, const char *verifier, char *code_out, si
     return true;
 }
 
-static bool auth_token_call(const char *what, const jval_t *payload, char **access_out, char **refresh_out, int64_t *expires_out, char *err, size_t err_n) {
+static bool is_invalid_grant(int status, const char *body) {
+    if (status >= 500 || !body || !body[0]) return false;
+    jval_t *root = j_parse(body);
+    jval_t *e = (root && root->type == J_OBJ) ? j_obj_get(root, "error") : NULL;
+    bool match = e && ((e->type == J_STR && strcmp(e->s, "invalid_grant") == 0) ||
+                       (e->type == J_OBJ && (strcmp(j_str_at(e, "code"), "invalid_grant") == 0 ||
+                                             strcmp(j_str_at(e, "type"), "invalid_grant") == 0)));
+    j_free(root);
+    return match;
+}
+
+static void set_aside(const char *id, const char *refresh) {
+    char err[256];
+    if (!auth_refuse(id, refresh, err, sizeof(err))) fprintf(stderr, "auth-router: %s: %s\n", id, err);
+}
+
+static bool auth_token_call(const char *what, const jval_t *payload, char **access_out, char **refresh_out, int64_t *expires_out, bool *refused_out, char *err, size_t err_n) {
     const char *url = env_or("CREST_AUTH_TOKEN_URL", AUTH_TOKEN_URL);
     const char *hdrs[3] = {
         "Content-Type: application/json",
@@ -141,6 +157,7 @@ static bool auth_token_call(const char *what, const jval_t *payload, char **acce
         snprintf(err, err_n, "%s: %s", what, herr);
         return false;
     }
+    if (refused_out) *refused_out = is_invalid_grant(resp.status, resp.body);
     if (resp.status != 200) {
         snprintf(err, err_n, "%s: HTTP %d: %s", what, resp.status, resp.body ? resp.body : "");
         http_resp_free(&resp);
@@ -204,7 +221,7 @@ bool auth_complete(const login_t *current, const char *code, const char *state, 
     snprintf(what, sizeof(what), "login %s", current->name);
     char *acc = NULL, *ref = NULL;
     int64_t exp = 0;
-    bool ok = auth_token_call(what, p, &acc, &ref, &exp, err, err_n);
+    bool ok = auth_token_call(what, p, &acc, &ref, &exp, NULL, err, err_n);
     j_free(p);
     if (!ok) return false;
 
@@ -268,6 +285,8 @@ bool auth_fresh(const login_t *l, login_t *out, char *err, size_t err_n) {
     bool ok = false;
     char *refresh_tok = NULL;
     login_list_t cur = {0};
+    char id[256];
+    auth_id_for_login(l->name, id, sizeof(id));
     if (!file_lock(lock_path, &fd, err, err_n)) goto done;
     ok = auth_load(&cur, err, err_n);
     bool already_fresh = false;
@@ -280,7 +299,13 @@ bool auth_fresh(const login_t *l, login_t *out, char *err, size_t err_n) {
             login_token_copy(out, found);
             already_fresh = true;
         } else {
-            refresh_tok = xstrdup(found->refresh);
+            bool refused = false;
+            ok = auth_refused(id, found->refresh, &refused, err, err_n);
+            if (ok && refused) {
+                snprintf(err, err_n, "login %s needs sign-in: its refresh token was refused (invalid_grant)", l->name);
+                ok = false;
+            }
+            if (ok) refresh_tok = xstrdup(found->refresh);
         }
     }
     login_list_free(&cur);
@@ -295,14 +320,16 @@ bool auth_fresh(const login_t *l, login_t *out, char *err, size_t err_n) {
     j_obj_set(p, "grant_type", j_str("refresh_token"));
     j_obj_set(p, "client_id", j_str(AUTH_CLIENT_ID));
     j_obj_set(p, "refresh_token", j_str(refresh_tok));
-    free(refresh_tok);
     char what[256];
     snprintf(what, sizeof(what), "login %s refresh", l->name);
     char *acc = NULL;
     char *ref = NULL;
     int64_t exp = 0;
-    ok = auth_token_call(what, p, &acc, &ref, &exp, err, err_n);
+    bool refused = false;
+    ok = auth_token_call(what, p, &acc, &ref, &exp, &refused, err, err_n);
     j_free(p);
+    if (!ok && refused) set_aside(id, refresh_tok);
+    free(refresh_tok);
     if (!ok) goto done;
 
     fd = -1;
@@ -635,6 +662,14 @@ bool oa_freshen_at(const char *name, const oa_tok_t *stored, int64_t at_ms, oa_t
     char prov_copy[128];
     snprintf(prov_copy, sizeof(prov_copy), "%s", prov);
     j_free(entry);
+    char id[256];
+    auth_credential_id(prov_copy, name, id, sizeof(id));
+    bool refused = false;
+    if (!auth_refused(id, cur.refresh, &refused, err, err_n)) goto done;
+    if (refused) {
+        snprintf(err, err_n, "%s needs sign-in: its refresh token was refused (invalid_grant)", name);
+        goto done;
+    }
 
     bool is_stencil = strcmp(prov_copy, "stencil") == 0;
     bool is_cursor = strcmp(prov_copy, "cursor") == 0;
@@ -696,6 +731,7 @@ bool oa_freshen_at(const char *name, const oa_tok_t *stored, int64_t at_ms, oa_t
         snprintf(err, err_n, "%s refresh: %s", name, herr);
         goto done;
     }
+    if (is_invalid_grant(resp.status, resp.body)) set_aside(id, cur.refresh);
     if (is_cursor ? (resp.status < 200 || resp.status > 299) : resp.status != 200) {
         snprintf(err, err_n, "%s refresh: HTTP %d: %s", name, resp.status, resp.body ? resp.body : "");
         http_resp_free(&resp);
@@ -710,6 +746,7 @@ bool oa_freshen_at(const char *name, const oa_tok_t *stored, int64_t at_ms, oa_t
     jval_t *logout = is_cursor ? j_obj_get(j, "shouldLogout") : NULL;
     if (logout && logout->type == J_BOOL && logout->b) {
         j_free(j);
+        set_aside(id, cur.refresh);
         snprintf(err, err_n, "%s refresh: invalid_grant: Cursor ended this session; run auth-router login %s again", name, name);
         goto done;
     }

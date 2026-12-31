@@ -103,7 +103,7 @@ void cred_list_free(cred_list_t *c) {
     memset(c, 0, sizeof(*c));
 }
 
-static void cred_list_push(cred_list_t *c, const char *name, const char *provider, const char *id, const char *kind, bool ready) {
+static void cred_list_push(cred_list_t *c, const char *name, const char *provider, const char *id, const char *kind, bool ready, bool refused) {
     if (c->len == c->cap) {
         size_t ncap = c->cap ? c->cap * 2 : 8;
         c->items = realloc(c->items, ncap * sizeof(cred_t));
@@ -115,6 +115,7 @@ static void cred_list_push(cred_list_t *c, const char *name, const char *provide
     c->items[c->len].id = xstrdup(id);
     c->items[c->len].kind = xstrdup(kind);
     c->items[c->len].ready = ready;
+    c->items[c->len].refused = refused;
     c->len++;
 }
 
@@ -586,6 +587,67 @@ static bool google_id(const char *id) {
     return strncmp(id, ACP_PROVIDER, n) == 0 && (id[n] == ':' || id[n] == '\0');
 }
 
+bool auth_google_account(const char *id) {
+    return google_id(id) || strncmp(id, "google-", 7) == 0;
+}
+
+bool auth_refused(const char *id, const char *refresh, bool *out, char *err, size_t err_n) {
+    *out = false;
+    if (!refresh || !refresh[0]) return true;
+    char *text = NULL;
+    if (!state_read_text("/refused", &text, err, err_n)) return false;
+    char hex[65];
+    sha256_hex(refresh, hex);
+    char *p = text;
+    while (*p) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        char *fields[3];
+        if (split_tabs(p, 3, fields) == 2 && strcmp(fields[0], id) == 0 && strcmp(fields[1], hex) == 0) *out = true;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    free(text);
+    return true;
+}
+
+static bool refused_rewrite(const char *id, const char *refresh, char *err, size_t err_n) {
+    char *text = NULL;
+    if (!state_read_text("/refused", &text, err, err_n)) return false;
+    sb_t sb;
+    sb_init(&sb);
+    bool changed = false;
+    char *p = text;
+    while (*p) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        size_t n = strlen(id);
+        if (strncmp(p, id, n) == 0 && p[n] == '\t') changed = true;
+        else if (*p) sb_printf(&sb, "%s\n", p);
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (refresh) {
+        char hex[65];
+        sha256_hex(refresh, hex);
+        sb_printf(&sb, "%s\t%s\n", id, hex);
+        changed = true;
+    }
+    bool ok = !changed || state_write_text("/refused", sb.data ? sb.data : "", sb.len, err, err_n);
+    sb_free(&sb);
+    free(text);
+    return ok;
+}
+
+bool auth_refuse(const char *id, const char *refresh, char *err, size_t err_n) {
+    if (!valid_id(id, err, err_n)) return false;
+    int fd = -1;
+    if (!state_lock("/logins.lock", &fd, err, err_n)) return false;
+    bool ok = refused_rewrite(id, refresh, err, err_n);
+    file_unlock(fd);
+    return ok;
+}
+
 bool auth_holds(hold_list_t *out, char *err, size_t err_n) {
     memset(out, 0, sizeof(*out));
     char *text = NULL;
@@ -874,6 +936,7 @@ bool auth_forget(const char *id, char *err, size_t err_n) {
         ok = write_holds(&next, err, err_n);
         hold_list_free(&next);
     }
+    if (ok && !auth_google_account(id)) ok = refused_rewrite(id, NULL, err, err_n);
     hold_list_free(&cur);
     file_unlock(fd);
     if (!ok) return false;
@@ -1053,14 +1116,14 @@ bool auth_credential_pick(const str_list_t *names, const cred_list_t *pool, cred
         for (size_t j = 0; j < pool->len; j++) {
             if (!used[j] && strcmp(pool->items[j].name, names->items[i]) == 0) {
                 used[j] = true;
-                cred_list_push(out, pool->items[j].name, pool->items[j].provider, pool->items[j].id, pool->items[j].kind, pool->items[j].ready);
+                cred_list_push(out, pool->items[j].name, pool->items[j].provider, pool->items[j].id, pool->items[j].kind, pool->items[j].ready, pool->items[j].refused);
                 break;
             }
         }
     }
     for (size_t j = 0; j < pool->len; j++) {
         if (!used[j]) {
-            cred_list_push(out, pool->items[j].name, pool->items[j].provider, pool->items[j].id, pool->items[j].kind, pool->items[j].ready);
+            cred_list_push(out, pool->items[j].name, pool->items[j].provider, pool->items[j].id, pool->items[j].kind, pool->items[j].ready, pool->items[j].refused);
         }
     }
     free(used);
@@ -1081,7 +1144,9 @@ static bool auth_credentials_load(bool signed_logins_only, cred_list_t *out, cha
             if (signed_logins_only && !logins.items[i].access[0]) continue;
             char id[256];
             auth_id_for_login(logins.items[i].name, id, sizeof(id));
-            cred_list_push(&pool, logins.items[i].name, "anthropic", id, "login", true);
+            bool refused = false;
+            ok = ok && auth_refused(id, logins.items[i].refresh, &refused, err, err_n);
+            cred_list_push(&pool, logins.items[i].name, "anthropic", id, "login", true, refused);
         }
         for (size_t i = 0; i < ak->obj_len; i++) {
             const char *name = ak->obj[i].key;
@@ -1091,10 +1156,12 @@ static bool auth_credentials_load(bool signed_logins_only, cred_list_t *out, cha
                 const char *prov = ak_provider(name, entry);
                 char id[256];
                 auth_credential_id(prov, name, id, sizeof(id));
-                cred_list_push(&pool, name, prov, id, kind, strcmp(kind, "acp") != 0 || acp_signed(name));
+                bool refused = false;
+                if (strcmp(kind, "oauth") == 0) ok = ok && auth_refused(id, j_str_at(entry, "refresh"), &refused, err, err_n);
+                cred_list_push(&pool, name, prov, id, kind, strcmp(kind, "acp") != 0 || acp_signed(name), refused);
             }
         }
-        ok = auth_credential_pick(&names, &pool, out, err, err_n);
+        ok = ok && auth_credential_pick(&names, &pool, out, err, err_n);
     }
     cred_list_free(&pool);
     str_list_free(&names);

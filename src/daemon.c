@@ -219,6 +219,29 @@ static bool fill_cred_secret(const cred_t *c, jval_t *out, bool refresh_sync, ch
     return false;
 }
 
+static bool set_aside_and_movable(const char *kind, const char *name) {
+    char err[256];
+    cred_list_t all = {0};
+    if (!auth_routable_credentials(&all, err, sizeof(err))) return false;
+    bool movable = false;
+    for (size_t i = 0; i < all.len; i++) {
+        const cred_t *c = &all.items[i];
+        if (strcmp(c->kind, kind) == 0 && strcmp(c->name, name) == 0) {
+            movable = c->refused && !auth_google_account(c->provider);
+        }
+    }
+    cred_list_free(&all);
+    return movable;
+}
+
+static bool sign_in_health(const char *id, const char *refresh, char *health, size_t n) {
+    bool refused = false;
+    char err[256];
+    if (!auth_refused(id, refresh, &refused, err, sizeof(err))) snprintf(health, n, "%.127s", err);
+    else if (refused) snprintf(health, n, "%s", auth_google_account(id) ? "needs sign-in (all Google accounts are stopped)" : "needs sign-in");
+    return refused;
+}
+
 static jval_t *build_status_or_list(bool include_holds, char *err, size_t err_n) {
     login_list_t logins = {0};
     hold_list_t holds = {0};
@@ -247,6 +270,7 @@ static jval_t *build_status_or_list(bool include_holds, char *err, size_t err_n)
             auth_id_for_login(l->name, id, sizeof(id));
             char health[128];
             auth_health(id, &holds, now, health, sizeof(health));
+            bool refused = sign_in_health(id, l->refresh, health, sizeof(health));
             jval_t *item = j_obj();
             j_obj_set(item, "name", j_str(l->name));
             j_obj_set(item, "provider", j_str("anthropic"));
@@ -259,6 +283,7 @@ static jval_t *build_status_or_list(bool include_holds, char *err, size_t err_n)
             const char *st = "expired";
             if (l->access[0] && l->expires > now) st = "ok";
             else if (l->refresh[0]) st = "expired-refreshable";
+            if (refused) st = "needs-sign-in";
             jval_t *li = j_obj();
             j_obj_set(li, "name", j_str(l->name));
             j_obj_set(li, "provider", j_str("anthropic"));
@@ -282,6 +307,7 @@ static jval_t *build_status_or_list(bool include_holds, char *err, size_t err_n)
             auth_credential_id(prov, name, id, sizeof(id));
             char health[128];
             auth_health(id, &holds, now, health, sizeof(health));
+            bool refused = strcmp(type, "oauth") == 0 && sign_in_health(id, j_str_at(entry, "refresh"), health, sizeof(health));
 
             jval_t *item = j_obj();
             j_obj_set(item, "name", j_str(name));
@@ -311,6 +337,7 @@ static jval_t *build_status_or_list(bool include_holds, char *err, size_t err_n)
                 const char *st = "expired";
                 if (acc[0] && (exp == 0 || exp > now)) st = "ok";
                 else if (ref[0]) st = "expired-refreshable";
+                if (refused) st = "needs-sign-in";
                 jval_t *li = j_obj();
                 j_obj_set(li, "name", j_str(name));
                 j_obj_set(li, "provider", j_str(prov));
@@ -518,6 +545,12 @@ static bool eval_route_plan(const jval_t *req,
                     break;
                 }
                 if (pres_out->http_status != 429) {
+                    bool moves_on = false;
+                    for (size_t i = 0; i < ordered_creds.len; i++) {
+                        const cred_t *c = &ordered_creds.items[i];
+                        if (strcmp(c->id, id) == 0 && c->refused && !auth_google_account(c->provider)) moves_on = true;
+                    }
+                    if (moves_on) continue;
                     any_held = false;
                     break;
                 }
@@ -582,6 +615,17 @@ static jval_t *build_route_response(const policy_res_t *pres, const cred_t *cred
         jval_t *res = make_err("no signed-in " ACP_PROVIDER " account; run: auth-router login " ACP_PROVIDER " <name>");
         j_obj_set(res, "reason", j_str("not_signed_in"));
         j_obj_set(res, "provider", j_str(ACP_PROVIDER));
+        j_obj_set(res, "http_status", j_int(pres->http_status));
+        j_obj_set(res, "retry_ms", j_int(0));
+        j_obj_set(res, "retry", j_int(0));
+        return res;
+    }
+    if (!pres->has_selected && pres->refused_id[0]) {
+        char msg[512];
+        snprintf(msg, sizeof(msg), "%s: Google refused this login (invalid_grant), which can mean a ban; no other Google account is used until it is signed in again or removed", pres->refused_id);
+        jval_t *res = make_err(msg);
+        j_obj_set(res, "reason", j_str("sign_in"));
+        j_obj_set(res, "held_id", j_str(pres->refused_id));
         j_obj_set(res, "http_status", j_int(pres->http_status));
         j_obj_set(res, "retry_ms", j_int(0));
         j_obj_set(res, "retry", j_int(0));
@@ -998,6 +1042,46 @@ static jval_t *exec_non_route_op(const jval_t *req, int64_t started_ms, bool bg_
     return make_err("unknown op");
 }
 
+static bool plan_locked(const jval_t *req, bool restricted, policy_res_t *pres, cred_t *cred, bool *has_cred, char *err, size_t err_n) {
+    char lock_path[1088];
+    state_path("/router.lock", lock_path, sizeof(lock_path));
+    int lfd = -1;
+    if (!file_lock(lock_path, &lfd, err, err_n)) return false;
+    bool ok = eval_route_plan(req, restricted, pres, cred, has_cred, err, err_n);
+    file_unlock(lfd);
+    return ok;
+}
+
+static jval_t *route_direct(const jval_t *req, bool restricted) {
+    char err[512];
+    err[0] = '\0';
+    for (int tries = 0; tries < 64; tries++) {
+        policy_res_t pres;
+        cred_t cred;
+        bool has_cred = false;
+        if (!plan_locked(req, restricted, &pres, &cred, &has_cred, err, sizeof(err))) return make_err(err);
+        jval_t *res = build_route_response(&pres, &cred, has_cred, true, err, sizeof(err));
+        if (!has_cred) return res ? res : make_err(err);
+        if (!res) {
+            bool moves_on = set_aside_and_movable(cred.kind, cred.name);
+            cred_single_free(&cred);
+            if (moves_on) continue;
+            return make_err(err);
+        }
+        policy_res_t again;
+        cred_t cred_again;
+        bool has_again = false;
+        bool ok = plan_locked(req, restricted, &again, &cred_again, &has_again, err, sizeof(err));
+        bool stands = ok && has_again && strcmp(cred_again.id, cred.id) == 0;
+        cred_single_free(&cred);
+        cred_single_free(&cred_again);
+        if (stands) return res;
+        j_free(res);
+        if (!ok) return make_err(err);
+    }
+    return make_err("routing changed while renewing; ask again");
+}
+
 jval_t *router_exec_direct(const jval_t *req, bool restricted) {
     if (!req || req->type != J_OBJ) return make_err("request must be a JSON object");
     const char *op = NULL;
@@ -1008,6 +1092,7 @@ jval_t *router_exec_direct(const jval_t *req, bool restricted) {
         quota_cache_absorb(q);
         return q;
     }
+    if (strcmp(op, "token") == 0 || strcmp(op, "route") == 0) return route_direct(req, restricted);
 
     char lock_path[1088];
     char err[512];
@@ -1018,22 +1103,7 @@ jval_t *router_exec_direct(const jval_t *req, bool restricted) {
         return make_err(err);
     }
 
-    jval_t *res = NULL;
-    if (strcmp(op, "token") == 0 || strcmp(op, "route") == 0) {
-        policy_res_t pres;
-        cred_t cred;
-        bool has_cred = false;
-        bool plan_ok = eval_route_plan(req, restricted, &pres, &cred, &has_cred, err, sizeof(err));
-        file_unlock(lfd);
-        if (!plan_ok) {
-            return make_err(err);
-        }
-        res = build_route_response(&pres, &cred, has_cred, true, err, sizeof(err));
-        if (!res) res = make_err(err);
-        cred_single_free(&cred);
-        return res;
-    }
-    res = exec_non_route_op(req, 0, false);
+    jval_t *res = exec_non_route_op(req, 0, false);
     file_unlock(lfd);
     return res;
 }
@@ -1053,8 +1123,7 @@ typedef struct {
 typedef struct {
     int client_idx;
     uint64_t conn_id;
-    policy_res_t pres;
-    cred_t cred;
+    jval_t *req;
 } refresh_waiter_t;
 
 typedef struct {
@@ -1180,9 +1249,6 @@ static int start_refresh_job(refresh_job_t *jobs, const char *kind, const char *
                 if (found) {
                     login_t fresh;
                     if (auth_fresh(found, &fresh, werr, sizeof(werr))) {
-                        j_obj_set(out, "ok", j_bool(true));
-                        j_obj_set(out, "access", j_str(fresh.access));
-                        j_obj_set(out, "expires", j_int(fresh.expires));
                         login_free(&fresh);
                         ok = true;
                     }
@@ -1196,18 +1262,13 @@ static int start_refresh_job(refresh_job_t *jobs, const char *kind, const char *
                 oa_tok_t fresh;
                 int64_t margin = lead_ms > 60000 ? lead_ms : 60000;
                 if (oa_freshen_at(name, &tok, now_ms() + margin, &fresh, werr, sizeof(werr))) {
-                    j_obj_set(out, "ok", j_bool(true));
-                    j_obj_set(out, "access", j_str(fresh.access));
-                    j_obj_set(out, "expires", j_int(fresh.expires));
-                    if (fresh.extra && fresh.extra->type == J_OBJ) {
-                        j_obj_set(out, "extra", j_clone(fresh.extra));
-                    }
                     oa_tok_free(&fresh);
                     ok = true;
                 }
                 oa_tok_free(&tok);
             }
         }
+        if (ok) j_obj_set(out, "ok", j_bool(true));
 
         if (!ok) {
             j_obj_set(out, "ok", j_bool(false));
@@ -1241,6 +1302,51 @@ static void drain_client_inbuf(client_t *clients,
                                int64_t started_ms,
                                bool bg_refresh);
 
+static void serve_route(client_t *c,
+                        int cidx,
+                        refresh_job_t *jobs,
+                        jval_t *req,
+                        const char *renewed_kind,
+                        const char *renewed_name) {
+    policy_res_t pres;
+    cred_t cred;
+    bool has_cred = false;
+    char err[512];
+    err[0] = '\0';
+    if (!eval_route_plan(req, c->restricted, &pres, &cred, &has_cred, err, sizeof(err))) {
+        client_queue_err(c, err);
+        j_free(req);
+        return;
+    }
+    bool renewed = has_cred && strcmp(cred.kind, renewed_kind) == 0 && strcmp(cred.name, renewed_name) == 0;
+    int64_t lead_ms = (has_cred && strcmp(cred.kind, "oauth") == 0) ? oa_margin_ms(cred.provider) : 60000;
+    if (has_cred && !renewed &&
+        (strcmp(cred.kind, "login") == 0 || strcmp(cred.kind, "oauth") == 0) &&
+        cred_needs_refresh(&cred, now_ms(), lead_ms, err, sizeof(err))) {
+        int jidx = find_job(jobs, cred.kind, cred.name);
+        if (jidx < 0) {
+            jidx = start_refresh_job(jobs, cred.kind, cred.name, lead_ms, err, sizeof(err));
+        }
+        cred_single_free(&cred);
+        refresh_waiter_t *w = add_waiter(jobs, jidx, cidx, c->conn_id);
+        if (w) {
+            w->req = req;
+            c->waiting_refresh = true;
+            return;
+        }
+        client_queue_err(c, err[0] ? err : "failed to start refresh");
+        j_free(req);
+        return;
+    }
+
+    jval_t *res = build_route_response(&pres, &cred, has_cred, false, err, sizeof(err));
+    cred_single_free(&cred);
+    if (!res) res = make_err(err);
+    client_queue_json(c, res);
+    j_free(res);
+    j_free(req);
+}
+
 static void finish_refresh_job(refresh_job_t *job,
                                refresh_job_t *jobs,
                                client_t *clients,
@@ -1253,21 +1359,30 @@ static void finish_refresh_job(refresh_job_t *job,
 
     jval_t *parsed = j_parse(job->result_buf.data ? job->result_buf.data : "");
     bool ok = parsed && parsed->type == J_OBJ && j_obj_get(parsed, "ok") && j_obj_get(parsed, "ok")->b;
-    const char *access = ok ? j_str_at(parsed, "access") : "";
-    int64_t expires = 0;
-    if (ok) j_int_at(parsed, "expires", &expires);
     const char *rerr = (!ok && parsed) ? j_str_at(parsed, "error") : "refresh worker failed";
     bool is_quota = strcmp(job->kind, "quota") == 0;
     bool quota_ok = is_quota && parsed && parsed->type == J_OBJ;
     if (quota_ok) quota_cache_absorb(parsed);
+
+    char kind[sizeof(job->kind)];
+    char name[sizeof(job->name)];
+    memcpy(kind, job->kind, sizeof(kind));
+    memcpy(name, job->name, sizeof(name));
+    refresh_waiter_t waiters[MAX_WAITERS];
+    size_t waiter_cnt = job->waiter_cnt;
+    memcpy(waiters, job->waiters, waiter_cnt * sizeof(waiters[0]));
+    sb_free(&job->result_buf);
+    job->active = false;
+    job->waiter_cnt = 0;
+    bool moves_on = !ok && !is_quota && set_aside_and_movable(kind, name);
 
     int drain_idx[MAX_WAITERS];
     uint64_t drain_conn[MAX_WAITERS];
     size_t drain_cnt = 0;
     int64_t done_now = now_ms();
 
-    for (size_t i = 0; i < job->waiter_cnt; i++) {
-        refresh_waiter_t *w = &job->waiters[i];
+    for (size_t i = 0; i < waiter_cnt; i++) {
+        refresh_waiter_t *w = &waiters[i];
         if (w->client_idx >= 0 && w->client_idx < MAX_CLIENTS &&
             clients[w->client_idx].fd >= 0 &&
             clients[w->client_idx].conn_id == w->conn_id) {
@@ -1280,17 +1395,9 @@ static void finish_refresh_job(refresh_job_t *job,
                 } else {
                     client_queue_err(c, "quota worker failed");
                 }
-            } else if (ok) {
-                jval_t *res = make_ok();
-                route_base(res, &w->pres);
-                route_selected(res, &w->pres);
-                j_obj_set(res, "kind", j_str(w->cred.kind));
-                j_obj_set(res, "credential_id", j_str(w->cred.id));
-                j_obj_set(res, "access", j_str(access));
-                j_obj_set(res, "expires", j_int(expires));
-                copy_oauth_extra(j_obj_get(parsed, "extra"), res);
-                client_queue_json(c, res);
-                j_free(res);
+            } else if (ok || moves_on) {
+                serve_route(c, w->client_idx, jobs, w->req, ok ? kind : "", ok ? name : "");
+                w->req = NULL;
             } else {
                 client_queue_err(c, rerr);
             }
@@ -1300,13 +1407,10 @@ static void finish_refresh_job(refresh_job_t *job,
                 drain_cnt++;
             }
         }
-        cred_single_free(&w->cred);
+        j_free(w->req);
     }
 
     j_free(parsed);
-    sb_free(&job->result_buf);
-    job->active = false;
-    job->waiter_cnt = 0;
 
     for (size_t i = 0; i < drain_cnt; i++) {
         int cidx = drain_idx[i];
@@ -1326,6 +1430,10 @@ static void trigger_bg_refreshes(refresh_job_t *jobs, int64_t lead_ms) {
         for (size_t i = 0; i < logins.len; i++) {
             const login_t *l = &logins.items[i];
             if (!l->refresh[0]) continue;
+            char id[256];
+            auth_id_for_login(l->name, id, sizeof(id));
+            bool refused = false;
+            if (!auth_refused(id, l->refresh, &refused, err, sizeof(err)) || refused) continue;
             if (l->expires > 0 && l->expires - now <= lead_ms) {
                 if (find_job(jobs, "login", l->name) < 0) {
                     start_refresh_job(jobs, "login", l->name, lead_ms, err, sizeof(err));
@@ -1342,6 +1450,10 @@ static void trigger_bg_refreshes(refresh_job_t *jobs, int64_t lead_ms) {
             if (!e || e->type != J_OBJ) continue;
             if (strcmp(j_str_at(e, "type"), "oauth") != 0) continue;
             if (!j_str_at(e, "refresh")[0]) continue;
+            char id[256];
+            auth_credential_id(ak_provider(name, e), name, id, sizeof(id));
+            bool refused = false;
+            if (!auth_refused(id, j_str_at(e, "refresh"), &refused, err, sizeof(err)) || refused) continue;
             int64_t exp = 0;
             j_int_at(e, "expires", &exp);
             if (exp > 0 && exp - now <= lead_ms) {
@@ -1491,46 +1603,7 @@ static void handle_client_line(client_t *clients,
     }
 
     if (strcmp(op, "token") == 0 || strcmp(op, "route") == 0) {
-        policy_res_t pres;
-        cred_t cred;
-        bool has_cred = false;
-        char err[512];
-        err[0] = '\0';
-        if (!eval_route_plan(req, c->restricted, &pres, &cred, &has_cred, err, sizeof(err))) {
-            client_queue_err(c, err);
-            j_free(req);
-            return;
-        }
-        int64_t lead_ms = (pres.has_selected && has_cred && strcmp(cred.kind, "oauth") == 0)
-                              ? oa_margin_ms(cred.provider)
-                              : 60000;
-        if (pres.has_selected && has_cred &&
-            (strcmp(cred.kind, "login") == 0 || strcmp(cred.kind, "oauth") == 0) &&
-            cred_needs_refresh(&cred, now_ms(), lead_ms, err, sizeof(err))) {
-            int jidx = find_job(jobs, cred.kind, cred.name);
-            if (jidx < 0) {
-                jidx = start_refresh_job(jobs, cred.kind, cred.name, lead_ms, err, sizeof(err));
-            }
-            refresh_waiter_t *w = add_waiter(jobs, jidx, cidx, c->conn_id);
-            if (w) {
-                w->pres = pres;
-                w->cred = cred;
-                c->waiting_refresh = true;
-                j_free(req);
-                return;
-            }
-            cred_single_free(&cred);
-            client_queue_err(c, err[0] ? err : "failed to start refresh");
-            j_free(req);
-            return;
-        }
-
-        jval_t *res = build_route_response(&pres, &cred, has_cred, false, err, sizeof(err));
-        cred_single_free(&cred);
-        if (!res) res = make_err(err);
-        client_queue_json(c, res);
-        j_free(res);
-        j_free(req);
+        serve_route(c, cidx, jobs, req, "", "");
         return;
     }
 
@@ -1880,7 +1953,7 @@ int daemon_run(const daemon_cfg_t *cfg, char *err, size_t err_n) {
                 jobs[i].pid = -1;
             }
             for (size_t w = 0; w < jobs[i].waiter_cnt; w++) {
-                cred_single_free(&jobs[i].waiters[w].cred);
+                j_free(jobs[i].waiters[w].req);
             }
             sb_free(&jobs[i].result_buf);
             jobs[i].active = false;

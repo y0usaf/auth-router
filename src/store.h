@@ -57,6 +57,7 @@ typedef struct {
     char *id;
     char *kind;
     bool ready;
+    bool refused;
 } cred_t;
 
 typedef struct {
@@ -112,6 +113,9 @@ bool ak_remove(const char *name, char *err, size_t err_n);
 bool ak_set_named(const char *provider, const char *name, const char *key, char *err, size_t err_n);
 
 bool auth_holds(hold_list_t *out, char *err, size_t err_n);
+bool auth_google_account(const char *id);
+bool auth_refused(const char *id, const char *refresh, bool *out, char *err, size_t err_n);
+bool auth_refuse(const char *id, const char *refresh, char *err, size_t err_n);
 bool auth_limit(const char *id, const char *model, int status, const kv_t *headers, size_t hcnt, int64_t cooldown_ms, bool *limited_out, char *err, size_t err_n);
 bool auth_models(unavail_list_t *out, char *err, size_t err_n);
 bool auth_unavailable(const char *id, const char *model, const unavail_list_t *rows);
