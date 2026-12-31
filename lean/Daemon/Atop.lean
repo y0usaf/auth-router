@@ -48,7 +48,10 @@ def holdDetail (hold account : Json) (now : Int) : Option Held :=
     let model := cleaned (if name == "" then "all models" else name) 48
     if until_ == untilEnabled then some { model, left := "", reason := enableNote }
     else some { model, left := formatLeft (until_ - now),
-                reason := if textAt hold "reason" == "disabled" then "disabled" else "cooldown" }
+                reason := match textAt hold "reason" with
+                  | "stop" => "stopped"
+                  | "disabled" => "disabled"
+                  | _ => "cooldown" }
 
 def poolKey (w : Json) : Option (Int × Int) := do
   let used ← wholeAt w "used"
@@ -125,7 +128,9 @@ def buildLines (resp : Json) (now : Int) : List Line :=
   let holds := arrayAt resp "holds"
   (providersOf accounts).flatMap fun provider =>
     ((accounts.filter (textAt · "provider" == provider)).zipIdx.flatMap fun (a, i) =>
-      let lines := accountLines a now ++ holds.filterMap fun h =>
+      let stopped := textAt a "stopped"
+      let extra : List Line := if stopped == "" then [] else [{ win := "stopped", note := cleaned stopped 128 }]
+      let lines := accountLines a now ++ extra ++ holds.filterMap fun h =>
         (holdDetail h a now).map fun d => { win := d.model, resets := d.left, note := d.reason }
       match lines with
       | first :: rest =>
@@ -471,6 +476,8 @@ def buildModel (history : Array Series) (resp : Json) (now : Int) (expanded : Bo
     let mut b : Box := { title := clipBytes title 111, panel, hue := fg (hues.getD (fnv prov % 6) 0), r0 := m.rows.size }
     for a in group do
       let r0 := m.rows.size
+      if textAt a "stopped" != "" then
+        m := addRow m { kind := .text, text := cleaned (textAt a "stopped") 200, err := true }
       let (next, box, info) := accountRows history m b a now expanded grouped
       m := next
       b := box
@@ -1093,14 +1100,27 @@ def emit (s : String) : IO Unit := do
 
 def failedReply (why : String) : Json := .obj [("ok", enc false), ("error", .str why)]
 
+def marked (credentials : List Json) (account : Json) : Json :=
+  match credentials.find? fun c => textAt c "stopped" != "" && textAt c "id" == textAt account "id", account with
+  | some c, .obj fields => .obj (put fields "stopped" (enc (textAt c "stopped")))
+  | _, _ => account
+
+def merged (resp status : Json) : Json :=
+  match resp with
+  | .obj fields =>
+    let fields := match status.get? "holds" with
+      | some (.arr holds) => put fields "holds" (.arr holds)
+      | _ => fields
+    let accounts := (arrayAt resp "accounts").map (marked (arrayAt status "credentials"))
+    .obj (put fields "accounts" (.arr accounts))
+  | _ => resp
+
 def fetchQuota (o : Options) (cached : Fields) : IO Json := do
   try
     let resp := Json.obj (← ask o (wire "quota" []) 45000 cached)
     if !resp.getBool "ok" then return resp
     let status ← try (some <$> ask o (wire "status" []) 1000) catch _ => pure none
-    match resp, status.bind fun s => (Json.obj s).get? "holds" with
-    | .obj fields, some (.arr holds) => return .obj (put fields "holds" (.arr holds))
-    | _, _ => return resp
+    return merged resp (Json.obj (status.getD []))
   catch e => return failedReply (toString e)
 
 def fetchWorker (o : Options) : IO Unit := do

@@ -195,12 +195,17 @@ def cursorExpiry (access : String) (received : Int) : Int :=
 def wholeAt (j : Json) (key : String) : Option Int :=
   ((j.get? key).bind Json.dec?).bind fun d => if d.scale == 0 then some d.mant else none
 
+def errorWord (j : Json) : String :=
+  let inner := (j.get? "error").getD .null
+  if inner.getStr "code" == "invalid_grant" || inner.getStr "type" == "invalid_grant" then "invalid_grant"
+  else j.getStr "error"
+
 def answered (t : Target) (status : Option Nat) (body : ByteArray) (received : Int) (sent : String) (withScope : Bool) : Answered :=
   match Json.readBytes body with
   | some j =>
     let access := j.getStr "access_token"
     let refresh := j.getStr "refresh_token"
-    let error := j.getStr "error"
+    let error := errorWord j
     let logout := t.provider == "cursor" && j.getBool "shouldLogout"
     let code := status.getD (if access != "" then 200 else if error == "invalid_grant" then 400 else 0)
     if t.provider == "stencil" && withScope && code == 400 && error == "invalid_scope" then .rescope
@@ -294,7 +299,7 @@ def outcome (dir : String) (t : Target) (sent : String) (a : Answered) : Renewed
   match a with
   | .granted g =>
     { result := .renewed (staleAt t.provider t.kind g.access g.expires), token := some (sent, g.refresh), journal }
-  | .refused => { result := .refused, journal }
+  | .refused => { result := .refused, why := "invalid_grant, the refresh token was refused", journal }
   | .failed why => { result := .failed, why, journal }
   | .rescope => { result := .failed, why := "invalid_scope", journal }
 

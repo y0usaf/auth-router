@@ -134,7 +134,7 @@ def exchangeCode (name verifier code redirect : String) : IO Unit := do
   orderLast dir name
   let m ← reload dir {}
   let now ← nowMs
-  say s!"{name}\t{health m.state.toWorld now s!"anthropic:{name}"}\texpires in {span (login.expires - now)}"
+  say s!"{name}\t{signInNote m.state.toWorld now s!"anthropic:{name}"}\texpires in {span (login.expires - now)}"
 
 def port (name : String) (fallback : Nat) : IO Nat := do
   pure ((((← env name).bind (·.toNat?)).filter (· ≤ 65535)).getD fallback)

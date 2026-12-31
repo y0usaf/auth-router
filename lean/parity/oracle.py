@@ -29,7 +29,7 @@ def main():
     lines = [["reset"]] + [["cred", n, p, f"{p}:{n}", "apiKey", "1", "-"] for p, n in keys]
     for exclude, only in cases:
         lines += [["route", str(i), p, m] for i, (p, m) in enumerate(routes)]
-        lines += [["ev", "1000", "full", "ask", "-", exclude, "", "", "", only]]
+        lines += [["ev", "1000", "full", "ask", "-", exclude, "", "", "", only, "1"]]
     text = "".join("\t".join(x) + "\n" for x in lines)
     out = subprocess.run([f"{build}/policy-lean"], input=text, capture_output=True, text=True, check=True).stdout
     got = [(f[5], f[4], f[6], int(f[7])) for f in (x.split("\t") for x in out.split("\n")) if f[0] == "reply"]

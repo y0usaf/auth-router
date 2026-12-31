@@ -24,7 +24,7 @@ def google(cid_):
 
 def unmatched(only, logins, providers):
     wanted = [x for x in only.split(",") if x]
-    return bool(only) and (not wanted or any(logins.get(x) not in providers for x in wanted))
+    return bool(only) and (not wanted or any(x not in logins or providers is not None and logins[x] not in providers for x in wanted))
 
 
 def seed(root):

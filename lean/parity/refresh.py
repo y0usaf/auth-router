@@ -92,7 +92,7 @@ class Daemon:
 def lean(build, logins, events, google=()):
     lines = [["reset"]] + [["cred", n, "anthropic", f"anthropic:{n}", "login", "1", "0"] for n in logins]
     lines += [["cred", n, "google-antigravity", f"google-antigravity:{n}", "oauth", "1", "0"] for n in google]
-    ask = ["ev", "1000000", "full", "ask", "-", "", "", "", "", ""]
+    ask = ["ev", "1000000", "full", "ask", "-", "", "", "", "", "", "0"]
     for e in events:
         if e == "ask":
             lines += [["route", "0", "anthropic", ""], ask]
@@ -152,14 +152,14 @@ def main():
     d = Daemon(binary, build, ["a", "b"], {"a": 400, "b": 200})
     row("invalid_grant with another login ready", [d.ask(), d.ask(), d.server.hits],
         lean(build, ["a", "b"], ["ask", ("a", "refused"), ("b", "ok"), "ask"]),
-        ["error", "error", ["a", "a"]],
+        ["b=new-b", "b=new-b", ["a", "b"]],
         ["renew a", "signInAgain a", "renew b", "reply b", "reply b"])
     d.close()
 
     d = Daemon(binary, build, ["a", "b"], {"a": 400, "b": 400})
     row("invalid_grant on every login", [d.ask()],
         lean(build, ["a", "b"], ["ask", ("a", "refused"), ("b", "refused")]),
-        ["error"], ["renew a", "signInAgain a", "renew b", "signInAgain b", "reply 404"])
+        ["404"], ["renew a", "signInAgain a", "renew b", "signInAgain b", "reply 404"])
     d.close()
 
     d = Daemon(binary, build, ["a"], {"a": 200})
@@ -171,15 +171,15 @@ def main():
     d.server.gate.set()
     got = [d.read(waiter), d.ask()]
     row("disabled while renewal in flight", got, lean(build, ["a"], ["ask", "disable", ("a", "ok")]),
-        ["a=new-a", "429"], ["renew a", "reply 429"])
+        ["429", "429"], ["renew a", "reply 429"])
     d.close()
 
     d = Daemon(binary, build, [], {"g1": 400, "g2": 200}, google=["g1", "g2"])
     got = [d.ask("google-antigravity"), d.ask("google-antigravity"), d.server.hits]
     row("refused Google login, plain request", got,
         lean(build, [], ["google", ("g1", "refused"), "google"], google=["g1", "g2"]),
-        ["error", "error", ["g1", "g1"]],
-        ["renew g1", "signInAgain g1", "reply 401", "reply 401"])
+        ["error", "error", ["g1"]],
+        ["renew g1", "signInAgain g1", "renewFailed g1", "reply 404"])
     d.close()
 
     print("\n".join(rows))

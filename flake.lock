@@ -1,5 +1,40 @@
 {
   "nodes": {
+    "bot-tools": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798733244,
+        "narHash": "sha256-BsGMc/LZSlcLnrczLCVNvtlJyLSQf4XkFdVkCXZzLqQ=",
+        "ref": "feat/files-listen",
+        "rev": "f53d3ba8ab41db4ee1b4c8bdcc6a44ecf42a0ddf",
+        "revCount": 270,
+        "type": "git",
+        "url": "file:///home/y0usaf/dev/sandbox/vm-live-5tasks-20261231/t5-ar-socket/bot-tools-listen"
+      },
+      "original": {
+        "ref": "feat/files-listen",
+        "rev": "f53d3ba8ab41db4ee1b4c8bdcc6a44ecf42a0ddf",
+        "type": "git",
+        "url": "file:///home/y0usaf/dev/sandbox/vm-live-5tasks-20261231/t5-ar-socket/bot-tools-listen"
+      }
+    },
+    "martel": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798734647,
+        "narHash": "sha256-tEIP+p/A0qGqXiOWhoSjR/+N2IzlYPDgSOlRcv6ogo0=",
+        "owner": "y0usaf",
+        "repo": "martel",
+        "rev": "00c4803a9ba5e6a92baf85e36648d46b9021b811",
+        "type": "github"
+      },
+      "original": {
+        "owner": "y0usaf",
+        "repo": "martel",
+        "rev": "00c4803a9ba5e6a92baf85e36648d46b9021b811",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1794890597,
@@ -18,6 +53,8 @@
     },
     "root": {
       "inputs": {
+        "bot-tools": "bot-tools",
+        "martel": "martel",
         "nixpkgs": "nixpkgs"
       }
     }

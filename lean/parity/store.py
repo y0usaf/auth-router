@@ -102,7 +102,7 @@ def token_of(rng, known):
 
 def reply(out):
     if not out["ok"]:
-        return {"ok": False}
+        return {"ok": False, "reason": out.get("reason"), "held_id": out.get("held_id")}
     keep = ["http_status", "login_id", "provider", "model", "access", "api_key", "acp_dir", "email", "is_fallback", "route_rank", "ready_cnt", "reason", "held_id"]
     row = {k: out.get(k) for k in keep}
     if out["http_status"] != 200:
@@ -115,8 +115,9 @@ def ask(side, rng, known, stats, log):
     c_out, l_out = side.c(request), side.lean(request)
     routes = request.get("routes") or [request]
     providers = {r["provider"] for r in routes}
-    if seeds.unmatched(request.get("only", ""), {seeds.cid(p, n): p for n, p in known.items()}, providers):
-        assert not l_out["ok"] and "names no login" in l_out["error"], (request, c_out, l_out, log[-6:])
+    asked = None if request["op"] == "route" else providers
+    if seeds.unmatched(request.get("only", ""), {seeds.cid(p, n): p for n, p in known.items()}, asked):
+        assert all(not x["ok"] and "--only" in x["error"] for x in (c_out, l_out)), (request, c_out, l_out, log[-6:])
         stats["ask unmatched only"] += 1
         return
     if "no signed-in antigravity-acp account" in c_out.get("error", ""):
@@ -124,16 +125,13 @@ def ask(side, rng, known, stats, log):
         stats["ask unsigned"] += 1
         return
     c, l = reply(c_out), reply(l_out)
-    bare = request.get("only", "") in known.values() and ":" not in request.get("only", "")
-    missed = {x.split("\t")[1] for x in state(side.root, "unavailable").split("\n") if x and seeds.google(x.split("\t")[0])}
-    stopped = any(r.get("model", "") in missed for r in routes if r["provider"] == ACP)
-    turn = ACP in providers and (stopped or known.get(request.get("rotate_from", "")) == ACP)
-    if c != l and turn and not (l_out.get("provider") == ACP and l_out.get("model") in missed):
+    turn = ACP in providers and (known.get(request.get("rotate_from", "")) == ACP or request.get("exclude_provider") == ACP)
+    if c != l and turn:
         stats["ask google turn"] += 1
         return
-    if c != l and not bare:
+    if c != l:
         raise AssertionError((request, "C", c, "Lean", l, log[-6:]))
-    stats[f"ask {c.get('http_status')}{' disabled' if c.get('reason') == 'disabled' else ''}"] += 1
+    stats[f"ask {c.get('http_status')}{' ' + c['reason'] if c.get('reason') else ''}"] += 1
 
 
 def resolved(known, target):
@@ -142,8 +140,7 @@ def resolved(known, target):
 
 
 def collides(root, rid, model, disabled):
-    lasting = disabled and (rid == ACP or rid.startswith(ACP + ":"))
-    model = "" if lasting else model
+    model = "" if disabled and seeds.google(rid) else model
     return any(r[0] == rid and r[1] == model and (r[3] == "disabled") != disabled for r in state(root, "limits"))
 
 
@@ -156,7 +153,7 @@ def step(rng, known, root, logins, keys):
     ms = rng.choice([5, 10, 60, 600, 1440]) * 60000
     if op == "cool":
         status = rng.choice([429, 429, 402, 500])
-        if status == 402 and seeds.google(rid) or status != 500 and collides(root, rid, model, False):
+        if status != 500 and not (status == 402 and seeds.google(rid)) and collides(root, rid, model, False):
             return None
         return {"op": "cool", "id": target, "model": model, "status": status, "cooldown_ms": ms}
     if op == "disable":
@@ -166,7 +163,7 @@ def step(rng, known, root, logins, keys):
     if op == "missing":
         return {"op": "cool", "id": target, "model": model or "m1", "status": 404, "body": '{"error":{"code":"model_not_found"}}'}
     if op == "org":
-        if rid.startswith(ACP) or collides(root, rid, "", False):
+        if not seeds.google(rid) and collides(root, rid, "", False):
             return None
         return {"op": "cool", "id": target, "model": model or "m1", "status": 403,
                 "body": '{"error":{"details":{"error_code":"oauth_not_allowed_for_organization"}}}'}
@@ -245,7 +242,7 @@ def beside(build, lean, stats):
                         {"op": "cool", "id": "deepseek:d2", "status": 429, "cooldown_ms": 3600000}):
             assert side.lean(request)["ok"]
         assert [r[3] for r in state(root, "limits")] == ["cool", "disabled"], state(root, "limits")
-        ordered = {"op": "token", "provider": "deepseek", "only": "deepseek:d2,deepseek:deepseek"}
+        ordered = {"op": "token", "provider": "deepseek", "only": "deepseek:d2,deepseek"}
         single = {"op": "token", "provider": "deepseek", "only": "deepseek:d2"}
         seen = side.c(ordered)
         assert seen["http_status"] == 429 and seen["reason"] == "disabled" and seen["held_id"] == "deepseek:d2", seen

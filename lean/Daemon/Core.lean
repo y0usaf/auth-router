@@ -56,19 +56,20 @@ def lockFor (m : Mem) (id : String) (gen : Nat) : Option (Cred × Target) :=
 
 def prepare (dir : String) (m : Mem) (id : String) (t : Target) (lock : UInt32) (ahead : Int) : IO (Mem × Step) := do
   let m ← reload dir m
+  let now := Int.ofNat (← Files.now)
   let settled : Option Renewal :=
     if m.state.refused.contains id then some .refused
-    else if googleId id && googleStopped m.state.toWorld then some (.renewed none)
+    else if googleId id && (googleStop m.state.toWorld now []).isSome then some (.renewed none)
     else none
   match settled with
   | some result => pure (m, .done { result })
-  | none => pure (m, ← renew dir t lock (Int.ofNat (← Files.now)) ahead)
+  | none => pure (m, ← renew dir t lock now ahead)
 
 def conclude (dir : String) (m : Mem) (id : String) (gen : Nat) (r : Renewed) : IO (Mem × List Output) := do
   let m := match r.token with
     | some (_, new) => if new == "" then m else { m with seen := (id, hash new, gen) :: m.seen }
     | none => m
-  let (m, out) ← event dir m (.renewed id gen r.result) "invalid_grant"
+  let (m, out) ← event dir m (.renewed id gen r.result)
   if let some journal := r.journal then Disk.remove journal
   return (m, out)
 
@@ -110,7 +111,7 @@ def recoverOne (dir : String) (m : Mem) (c : Cred) : IO Mem := do
   try
     if !(← Disk.there journal) then return m
     let m ← match ← applyReply dir t token none false with
-      | .refused => pure (← event dir m (.renewed c.id c.gen .refused) "invalid_grant" [(c.id, c.gen)]).1
+      | .refused => pure (← event dir m (.renewed c.id c.gen .refused) "" [(c.id, c.gen)]).1
       | _ => pure m
     Disk.remove journal
     return m

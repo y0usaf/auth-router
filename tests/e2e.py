@@ -3853,24 +3853,6 @@ def test_only_cannot_pass_a_stopped_google_login(bin_path, tmp_dir):
     print("PASS --only never passes a signed-out or refused Google login; the answer names the login to sign in")
 
 
-LEAN_GAPS = (
-    (test_invalid_grant_sets_login_aside, "forget does not clear a refused sign-in"),
-    (test_google_invalid_grant_stops, "enable google is still needed after a refused login is removed, and the route that found the refusal falls through to Claude"),
-    (test_google_single_rule, "402 and organisation refusals disable Google until enabled, no atop or status stopped rows for them, API keys stop too"),
-    (test_enable_google_keeps_refused_stopped, "no atop stopped rows, a never signed in login reads ready, and the refusal leaves a hold that enable google ends"),
-    (test_only_unknown_name_is_an_error, "route --only naming a provider outside the chain is an error"),
-)
-
-
-def expect_lean_gap(test, why, bin_path, tmp_dir):
-    try:
-        test(bin_path, tmp_dir)
-    except AssertionError:
-        print(f"NOT YET ON LEAN {test.__name__}: {why}")
-    else:
-        raise AssertionError(f"{test.__name__} passes now; take it out of LEAN_GAPS")
-
-
 def main():
     args = [a for a in sys.argv[1:] if a != "--lean"]
     lean = "--lean" in sys.argv
@@ -3914,9 +3896,12 @@ def main():
             test_disabled_during_renewal_not_handed_out(bin_path, tmp)
             test_only_bare_id_never_another(bin_path, tmp)
             test_only_cannot_pass_a_stopped_google_login(bin_path, tmp)
-            for test, why in LEAN_GAPS:
-                expect_lean_gap(test, why, bin_path, tmp)
-    print(f"E2E PASSED except {len(LEAN_GAPS)} tests NOT YET ON LEAN" if lean else "ALL E2E PASSED")
+            test_invalid_grant_sets_login_aside(bin_path, tmp)
+            test_google_invalid_grant_stops(bin_path, tmp)
+            test_google_single_rule(bin_path, tmp)
+            test_enable_google_keeps_refused_stopped(bin_path, tmp)
+            test_only_unknown_name_is_an_error(bin_path, tmp)
+    print("ALL E2E PASSED")
 
 
 if __name__ == "__main__":

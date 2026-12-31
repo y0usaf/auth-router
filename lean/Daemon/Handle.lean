@@ -52,7 +52,11 @@ def routesOf (req : Json) : IO (List Route) := do
 
 def routeAsk (req : Json) : IO Next := do
   let ask : Req := { routes := ← routesOf req, only := req.getStr "only", exclude := req.getStr "exclude_provider",
-                     prefer := req.getStr "prefer", top := req.getStr "top", rotateFrom := req.getStr "rotate_from" }
+                     prefer := req.getStr "prefer", top := req.getStr "top", rotateFrom := req.getStr "rotate_from",
+                     chain := req.getStr "op" == "route" }
+  match req.get? "only" with
+  | none | some .null | some (.str _) => pure ()
+  | _ => Disk.fail "only must be a string"
   if req.getStr "op" == "route" && ordered ask.only then Disk.fail "an ordered only list is for token, not route"
   return .ask ask ((whole req "now_ms").filter (· > 0))
 
@@ -89,9 +93,10 @@ def timing (status retry primary : Int) (fallback : Bool) (rank ready : Int) : L
   [("http_status", num status), ("retry_ms", num retry), ("retry_s", num (seconds retry)),
    ("primary_retry_ms", num primary), ("is_fallback", enc fallback), ("route_rank", num rank), ("ready_cnt", num ready)]
 
-def unserved (status retry primary : Int) (more : List (String × Json)) : List (String × Json) :=
+def unserved (status retry primary : Int) (more : List (String × Json))
+    (why : String := "no login can serve the call") : List (String × Json) :=
   success (timing status retry primary false (-1) 0 ++
-    [("provider", enc ""), ("model", enc ""), ("login_id", enc ""), ("error", enc "no login can serve the call"),
+    [("provider", enc ""), ("model", enc ""), ("login_id", enc ""), ("error", enc why),
      ("retry", num (seconds retry)), ("status", num status)] ++ more)
 
 def answerFields (dir : String) (m : Mem) : Answer → IO (List (String × Json))
@@ -131,8 +136,16 @@ def answerFields (dir : String) (m : Mem) : Answer → IO (List (String × Json)
     pure (failure s!"{id}: {why}; no other Google account is used until it is signed in again or removed" ++
       [("reason", enc "sign_in"), ("held_id", enc id), ("http_status", num 404), ("retry_ms", num 0),
        ("retry", num 0)])
+  | .refusedCall held retry primary =>
+    pure (unserved 429 retry primary [("reason", enc "refused_call"), ("held_id", enc held)]
+      s!"{held}: Google refused the call (402/403); no other Google account is used")
+  | .noModel held =>
+    pure (unserved 404 0 0 [("reason", enc "model_not_found"), ("held_id", enc held)]
+      s!"{held}: Google answered model_not_found; no other Google account is used")
   | .nothing => pure (unserved 404 0 0 [])
-  | .unknownOnly name => Disk.fail s!"--only {name} names no login of the asked provider; write it as provider:name"
+  | .unknownOnly name asked =>
+    Disk.fail (if (wanted name).isEmpty then "--only names no login; use <provider>:<name>"
+      else s!"--only: no {asked} login '{name}'; use <provider>:<name>")
 
 def mask (key : String) : String :=
   let chars := key.toList
@@ -146,35 +159,57 @@ def enableNote : String := "disabled, until: auth-router enable google"
 
 def rest (h : Hold) (now : Int) : String :=
   if h.ends == untilEnabled then enableNote
-  else (if h.kind == .reset then "limited, resets in " else "cooling ") ++ span (h.ends - now)
+  else (match h.kind with
+    | .stop => "stopped: call refused (402/403), ends in "
+    | .reset => "limited, resets in "
+    | _ => "cooling ") ++ span (h.ends - now)
 
-def needsOwnSignIn (w : World) (id : String) : Bool :=
-  w.refused.contains id || w.pool.any fun c => c.id == id && signedOut c
+def holdsNote (w : World) (now : Int) (id : String) : String :=
+  let mine := w.holds.filter fun h => h.id == id && h.ends > now
+  let base := (mine.filter (·.model == "")).foldl (fun (best : Option Hold) h =>
+    if best.any (·.ends ≥ h.ends) then best else some h) none
+  let parts := (base.map (rest · now)).toList ++
+    (mine.filter (·.model != "")).map fun h => s!"{h.model} {rest h now}"
+  if parts.isEmpty then "ready" else "; ".intercalate parts
 
-def stoppedByHold : String := "stopped, until: auth-router enable google"
+def signInNote (w : World) (now : Int) (id : String) : String :=
+  if !w.refused.contains id then holdsNote w now id
+  else if googleId id then "needs sign-in (all Google accounts are stopped)"
+  else "needs sign-in"
 
-def health (w : World) (now : Int) (id : String) : String :=
-  if needsOwnSignIn w id then
-    if googleId id then "needs sign-in (all Google accounts are stopped)" else "needs sign-in"
-  else if googleId id && (disabledOff w).isSome then stoppedByHold
-  else if googleId id && (needsSignIn w).isSome then s!"stopped: {(needsSignIn w).getD ""} needs sign-in"
-  else if googleId id && (googleOff w).isSome then stoppedByHold
+def googleNoteFor (w : World) (now : Int) (id note : String) : Option String := do
+  let c ← w.pool.find? (·.id == id)
+  if !googleLogin c then none
+  else if c.kind == .acp && !c.signed then
+    some ("needs sign-in" ++ if signedOut c then " (all Google accounts are stopped)" else "")
   else
-    let mine := w.holds.filter fun h => h.id == id && h.ends > now
-    let base := (mine.filter (·.model == "")).foldl (fun (best : Option Hold) h =>
-      if best.any (·.ends ≥ h.ends) then best else some h) none
-    let parts := (base.map (rest · now)).toList ++
-      (mine.filter (·.model != "")).map fun h => s!"{h.model} {rest h now}"
-    if parts.isEmpty then "ready" else "; ".intercalate parts
+    let stop ← googleStop w now (w.missing.map (·.model))
+    if refusedLogin w c then some note
+    else some <| match stop.why with
+      | .disabled =>
+        if disabledEnd w.holds id now > now then s!"stopped: {enableNote}" else s!"stopped: {stop.id} is {enableNote}"
+      | .refused | .signedOut => s!"stopped: {stop.id} needs sign-in"
+      | .paused =>
+        let whose := if stop.id == id then "" else stop.id ++ " "
+        s!"stopped: {whose}call refused (402/403), ends in {span (stop.ends - now)}"
+      | .noModel =>
+        "; ".intercalate ((if note == "ready" then [] else [note]) ++
+          (w.missing.filter (countsForGoogle w ·.id)).map fun m => s!"{m.model} stopped: model_not_found on {m.id}")
+
+def health (w : World) (now : Int) (id : String) : String × Bool :=
+  let note := signInNote w now id
+  match googleNoteFor w now id note with
+  | some stopped => (stopped, true)
+  | none => (note, false)
 
 def acpNote (dir name : String) : IO String := do
   if !(← acpSigned dir name) then return "not signed in"
   let email := (← acpMarker dir name).getStr "email"
   return if email == "" then "signed in" else s!"signed in as {email}"
 
-def listing (w : World) (id stored : String) : String :=
-  if needsOwnSignIn w id then "needs-sign-in"
-  else if googleId id && googleStopped w then "stopped"
+def listing (w : World) (id stored : String) (stopped : Bool) : String :=
+  if w.refused.contains id then "needs-sign-in"
+  else if stopped then "stopped"
   else stored
 
 def inventory (dir : String) (m : Mem) (now : Int) : IO (List Json × List Json) := do
@@ -189,28 +224,28 @@ def inventory (dir : String) (m : Mem) (now : Int) : IO (List Json × List Json)
   let mut logins : List Json := []
   for l in ranked do
     let id := s!"anthropic:{l.name}"
-    let said := health w now id
+    let said := signInNote w now id
     creds := row l.name "anthropic" "login" [("id", enc id), ("expires", num l.expires), ("health", enc said)] :: creds
     let state := if l.expires > now then "ok" else if l.refresh != "" then "expired-refreshable" else "expired"
-    logins := row l.name "anthropic" "login" [("state", enc (listing w id state)), ("note", enc said)] :: logins
+    logins := row l.name "anthropic" "login" [("state", enc (listing w id state false)), ("note", enc said)] :: logins
   for (name, entry) in m.snap.auth do
     let .obj _ := entry | continue
     let provider := providerOf name entry
     let kind := if entry.getStr "type" == "" then "api_key" else entry.getStr "type"
     let id := credId provider name
-    let said := health w now id
+    let (said, stopped) := health w now id
     let mut more : List (String × Json) := [("id", enc id), ("health", enc said)]
+    if stopped then more := more ++ [("stopped", enc said)]
     if kind == "api_key" then
       let masked := mask (entry.getStr "key")
       more := more ++ [("masked", enc masked)]
-      let refused := w.refused.contains id
-      logins := row name provider "key" [("state", enc (listing w id "ok")), ("note", enc (if refused then said else masked))] :: logins
+      logins := row name provider "key" [("state", enc "ok"), ("note", enc masked)] :: logins
     else if kind == "oauth" then
       let expires := intAt entry "expires"
       more := more ++ [("expires", num expires)]
       let state := if entry.getStr "access" != "" && (expires == 0 || expires > now) then "ok"
         else if entry.getStr "refresh" != "" then "expired-refreshable" else "expired"
-      logins := row name provider "oauth" [("state", enc (listing w id state)), ("note", enc said)] :: logins
+      logins := row name provider "oauth" [("state", enc (listing w id state stopped)), ("note", enc said)] :: logins
     else if kind == "acp" then
       more := more ++ [("note", enc (← acpNote dir name))]
     creds := row name provider kind more :: creds
@@ -226,7 +261,7 @@ def overview (dir : String) (m : Mem) (holds : Bool) : IO (List (String × Json)
     | none => []
   let held := (m.state.holds.filter (·.ends > now)).map fun h =>
     Json.obj [("id", enc h.id), ("model", enc h.model), ("until", num h.ends), ("remaining_ms", num (h.ends - now)),
-      ("reason", enc (if h.kind == .disabled then "disabled" else "limit"))]
+      ("reason", enc (match h.kind with | .disabled => "disabled" | .stop => "stop" | _ => "limit"))]
   let missing := m.state.missing.map fun x => Json.obj [("id", enc x.id), ("model", enc x.model)]
   return success (base ++ note ++ [("holds", .arr held), ("unavailable", .arr missing)])
 
@@ -387,7 +422,6 @@ def cool (dir : String) (m : Mem) (who : Caller) (req : Json) : IO (Mem × List 
   if limited then
     let now := Int.ofNat (← Files.now)
     let (next, _) ← call dir m who (.limit id model status.toNat (resetAt headers now) cooldown)
-      (if status == 402 then "payment required" else "")
     m := next
   let mut missing := false
   let mut disallowed := false
@@ -403,7 +437,7 @@ def cool (dir : String) (m : Mem) (who : Caller) (req : Json) : IO (Mem × List 
     if status == 403 && (((parsed.get? "error").bind (·.get? "details")).getD .null).getStr "error_code" ==
         "oauth_not_allowed_for_organization" then
       let held := asked.getD 3600000
-      let (next, _) ← call dir m who (.orgRefused id held) "organisation"
+      let (next, _) ← call dir m who (.orgRefused id held)
       m := next
       disallowed := true
       shown := held

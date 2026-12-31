@@ -38,7 +38,7 @@ inductive Renewal
   deriving DecidableEq, Repr
 
 def classify (status : Nat) (error : String) (logout : Bool) (staleAt : Option Int) : Renewal :=
-  if logout || (status == 400 && error == "invalid_grant") then .refused
+  if logout || (status < 500 && error == "invalid_grant") then .refused
   else if 200 ≤ status ∧ status < 300 then .renewed staleAt
   else .failed
 
@@ -68,6 +68,7 @@ inductive Output
 
 def holdOf (id model : String) (ends : Int) (kind : HoldKind) : Hold :=
   if kind == .disabled && googleId id then ⟨id, "", untilEnabled, .disabled⟩
+  else if kind == .stop then ⟨id, "", ends, .stop⟩
   else ⟨id, model, ends, kind⟩
 
 def alive (now : Int) (h : Hold) : Bool := h.lasting || decide (h.ends > now)
@@ -76,12 +77,23 @@ def sameSlot (a b : Hold) : Bool :=
   a.id == b.id && a.model == b.model && (a.kind == .disabled) == (b.kind == .disabled)
 
 def outranks (new old : Hold) : Bool :=
-  sameSlot old new && new.kind != .reset && decide (old.ends > new.ends)
+  sameSlot old new &&
+    (old.kind == .stop && new.kind != .disabled || new.kind != .reset && decide (old.ends > new.ends))
+
+def disabledThere (new old : Hold) : Bool :=
+  old.kind == .disabled && old.id == new.id && old.model == new.model
+
+def stretched (holds : List Hold) (new : Hold) : Hold :=
+  { new with ends := (holds.filter (sameSlot · new)).foldl (fun m h => max m h.ends) new.ends }
+
+def placed (holds : List Hold) (new : Hold) : List Hold := new :: holds.filter fun h => !sameSlot h new
 
 def record (holds : List Hold) (now : Int) (new : Hold) : List Hold :=
   let live := holds.filter (alive now)
-  if live.any (outranks new) then live
-  else new :: live.filter fun h => !sameSlot h new
+  if new.kind == .stop then
+    if live.any (disabledThere new) then live else placed live (stretched live new)
+  else if live.any (outranks new) then live
+  else placed live new
 
 def dropHolds (holds : List Hold) (now : Int) (id : String) : List Hold :=
   holds.filter fun h => h.lasting || (decide (h.ends > now) && h.id != id)
@@ -103,7 +115,7 @@ def limitKind (now : Int) (reset : Option Int) : HoldKind :=
   if (reset.filter fun t => decide (t > now)).isSome then .reset else .cool
 
 def waitsFor (s : State) : Option String :=
-  ((s.pool.find? fun c => refusedLogin s.toWorld c || signedOut c).map (·.id)).or (s.refused.find? googleId)
+  (s.pool.find? fun c => refusedLogin s.toWorld c || signedOut c).map (·.id)
 
 def forgetId (s : State) (now : Int) (id : String) : State :=
   { s with
@@ -161,14 +173,14 @@ def settleAll (now : Int) (fresh : Option String) : State → List Ask → State
 def holding (s : State) (now : Int) (h : Hold) : State :=
   { s with holds := record s.holds now h }
 
-def orgKind (id : String) : HoldKind := if googleId id then .disabled else .cool
+def orgKind (id : String) : HoldKind := if googleId id then .stop else .cool
 
 def run1 (s : State) (who : Caller) (now : Int) : Cmd → State × List Output
   | .ask tag req at_ => settle (lookAt who at_ now) now none s { tag, req }
   | .limit id model status reset cooldown =>
     if inRange cooldown && (status == 429 || status == 402) then
       let login := resolve s.pool id
-      let kind := if status == 402 && googleId login then .disabled else limitKind now reset
+      let kind := if status == 402 && googleId login then .stop else limitKind now reset
       (holding s now (holdOf login model (limitEnd now reset cooldown) kind), [])
     else (s, [])
   | .disable id model cooldown =>
@@ -182,7 +194,7 @@ def run1 (s : State) (who : Caller) (now : Int) : Cmd → State × List Output
   | .noModel id model =>
     if model == "" || s.missing.contains ⟨resolve s.pool id, model⟩ then (s, [])
     else ({ s with missing := ⟨resolve s.pool id, model⟩ :: s.missing }, [])
-  | .forget id => ({ forgetId s now id with refused := s.refused }, [])
+  | .forget id => ({ forgetId s now id with refused := s.refused.filter fun x => x != id || googleId x }, [])
   | .enableGoogle =>
     match waitsFor s with
     | some id => (s, [.signInFirst id])
@@ -209,13 +221,13 @@ def closed (s : State) (id : String) : State :=
 def restale (id : String) (staleAt : Option Int) (pool : List Cred) : List Cred :=
   pool.map fun c => if c.id == id then { c with staleAt } else c
 
-def shutIfGoogle (s : State) (now : Int) (id : String) (result : Renewal) : State :=
-  if result == .refused && googleId id then holding s now (holdOf id "" now .disabled) else s
-
 def finish (s : State) (now : Int) (id : String) (gen : Nat) (result : Renewal) : State × List Output :=
   let waiting := waitingOn s id
-  let t := shutIfGoogle (closed s id) now id result
-  if current s id gen then
+  let t := closed s id
+  if result == .refused && googleId id then
+    ({ t with refused := if current s id gen then id :: t.refused else t.refused },
+      (if current s id gen then [.signInAgain id] else []) ++ waiting.map fun a => .renewFailed a.tag id)
+  else if current s id gen then
     match result with
     | .renewed staleAt => settleAll now (some id) { t with pool := restale id staleAt t.pool } waiting
     | .refused =>
@@ -224,10 +236,10 @@ def finish (s : State) (now : Int) (id : String) (gen : Nat) (result : Renewal) 
     | .failed => (t, waiting.map fun a => .renewFailed a.tag id)
   else settleAll now none t waiting
 
-def renewEarly (s : State) (id : String) : State × List Output :=
+def renewEarly (s : State) (now : Int) (id : String) : State × List Output :=
   match s.pool.find? (·.id == id) with
   | some c =>
-    if s.renewing.any (·.1 == id) || s.refused.contains id || (googleId id && googleStopped s.toWorld) then (s, [])
+    if s.renewing.any (·.1 == id) || s.refused.contains id || (googleLogin c && (googleStop s.toWorld now []).isSome) then (s, [])
     else ({ s with renewing := (id, c.gen) :: s.renewing }, [.renew id c.gen])
   | none => (s, [])
 
@@ -235,7 +247,7 @@ def step (s : State) (now : Int) : Event → State × List Output
   | .call who cmd => if allowed who cmd then run1 s who now cmd else (s, [.denied])
   | .renewed id gen result =>
     if s.renewing.contains (id, gen) then finish s now id gen result else (s, [])
-  | .early id => renewEarly s id
+  | .early id => renewEarly s now id
 
 def run (s : State) : List (Int × Event) → State
   | [] => s

@@ -15,28 +15,31 @@ def kind : String → Kind
 def holdKind : String → HoldKind
   | "disabled" => .disabled
   | "reset" => .reset
+  | "stop" => .stop
   | _ => .cool
 
 def bit (b : Bool) : String := if b then "1" else "0"
 
 def row (status : Nat) (c : Option Cand) (fallback : Bool) (primary retry : Int) (ready : Nat)
-    (unsigned : Bool) (held : String) : String :=
+    (unsigned disabled : Bool) (held : String) (stop : Nat) : String :=
   let pick := match c with
     | some c => ["1", c.cred.name, c.route.provider, c.route.model, toString c.route.rank]
     | none => ["0", "", "", "", "-1"]
-  let seconds := if held != "" || retry > 0 then (retry + 999) / 1000 else 0
+  let seconds := if retry > 0 then (retry + 999) / 1000 else 0
   "\t".intercalate ([toString status] ++ pick ++
     [bit fallback, toString primary, toString retry, toString seconds, toString ready,
-     bit unsigned, bit (held != ""), held])
+     bit unsigned, bit disabled, held, toString stop])
 
 def show_ : Answer → String
-  | .give c f p n => row 200 (some c) f p 0 n false ""
-  | .wait r p => row 429 none false p r 0 false ""
-  | .disabled h r p => row 429 none false p r 0 false h
-  | .notSignedIn => row 404 none false 0 0 0 true ""
-  | .signIn _ => row 401 none false 0 0 0 false ""
-  | .nothing => row 404 none false 0 0 0 false ""
-  | .unknownOnly _ => row 400 none false 0 0 0 false ""
+  | .give c f p n => row 200 (some c) f p 0 n false false "" 0
+  | .wait r p => row 429 none false p r 0 false false "" 0
+  | .disabled h r p => row 429 none false p r 0 false true h 1
+  | .notSignedIn => row 404 none false 0 0 0 true false "" 0
+  | .signIn id => row 404 none false 0 0 0 false false id 2
+  | .refusedCall id r p => row 429 none false p r 0 false false id 4
+  | .noModel id => row 404 none false 0 0 0 false false id 5
+  | .nothing => row 404 none false 0 0 0 false false "" 0
+  | .unknownOnly .. => row 400 none false 0 0 0 false false "" 0
 
 def output : Output → String
   | .reply tag a => s!"reply\t{tag}\t{show_ a}"
@@ -51,6 +54,7 @@ def holdRow (h : Hold) : String :=
     | .disabled => "disabled"
     | .reset => "reset"
     | .cool => "cool"
+    | .stop => "stop"
   s!"{h.id}\t{h.model}\t{h.ends}\t{kind}"
 
 structure Run where
@@ -62,12 +66,12 @@ def cred (name provider id k signed staleAt : String) : Cred :=
   { name, provider, id, kind := kind k, staleAt := optInt staleAt,
     sign := if signed == "1" then .on else if signed == "x" then .out else .never }
 
-def request (routes : List Route) (exclude prefer top rotateFrom only : String) : Req :=
-  { routes, exclude, prefer, top, rotateFrom, only }
+def request (routes : List Route) (exclude prefer top rotateFrom only chain : String) : Req :=
+  { routes, exclude, prefer, top, rotateFrom, only, chain := chain == "1" }
 
 def command (r : Run) : List String → Option Cmd
-  | ["ask", look, exclude, prefer, top, rotateFrom, only] =>
-    some (.ask r.tag (request r.routes exclude prefer top rotateFrom only) (optInt look))
+  | ["ask", look, exclude, prefer, top, rotateFrom, only, chain] =>
+    some (.ask r.tag (request r.routes exclude prefer top rotateFrom only chain) (optInt look))
   | ["limit", id, model, status, reset, cooldown] =>
     some (.limit id model (nat status) (optInt reset) (int cooldown))
   | ["disable", id, model, cooldown] => some (.disable id model (int cooldown))
@@ -103,9 +107,10 @@ def apply (r : Run) : List String → Run × List String
     ({ r with state := { r.state with missing := r.state.missing ++ [⟨id, model⟩] } }, [])
   | ["route", rank, provider, model] =>
     ({ r with routes := r.routes ++ [⟨int rank, provider, model⟩] }, [])
-  | ["choose", now, exclude, prefer, top, rotateFrom, only] =>
+  | ["refused", id] => ({ r with state := { r.state with refused := id :: r.state.refused } }, [])
+  | ["choose", now, exclude, prefer, top, rotateFrom, only, chain] =>
     ({ r with routes := [] },
-      [show_ (answer r.state.toWorld (int now) (request r.routes exclude prefer top rotateFrom only))])
+      [show_ (answer r.state.toWorld (int now) (request r.routes exclude prefer top rotateFrom only chain))])
   | "ev" :: now :: who :: args =>
     match event r who args with
     | some e =>

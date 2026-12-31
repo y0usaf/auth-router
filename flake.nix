@@ -3,10 +3,23 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    martel = {
+      url = "github:y0usaf/martel?rev=00c4803a9ba5e6a92baf85e36648d46b9021b811";
+      flake = false;
+    };
+    bot-tools = {
+      url = "git+file:///home/y0usaf/dev/sandbox/vm-live-5tasks-20261231/t5-ar-socket/bot-tools-listen?ref=feat/files-listen&rev=f53d3ba8ab41db4ee1b4c8bdcc6a44ecf42a0ddf";
+      flake = false;
+    };
   };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      martel,
+      bot-tools,
+    }:
     let
       systems = [
         "x86_64-linux"
@@ -169,11 +182,38 @@
               mainProgram = "auth-router";
             };
           };
+          auth-router-lean = pkgs.stdenv.mkDerivation {
+            pname = "auth-router-lean";
+            version = "0.1.0";
+            dontUnpack = true;
+            dontFixup = true;
+            nativeBuildInputs = [ pkgs.lean4 ];
+            buildPhase = ''
+              cp -r ${self} auth-router
+              cp -r ${martel} martel
+              cp -r ${bot-tools} bot-tools
+              chmod -R u+w auth-router martel bot-tools
+              export HOME="$TMPDIR"
+              cd auth-router/lean
+              lake build --wfail AuthRouter auth-router-lean
+            '';
+            installPhase = ''
+              install -Dm755 .lake/build/bin/auth-router-lean "$out/bin/auth-router"
+              ln -s auth-router "$out/bin/crest-auth"
+              ln -s auth-router "$out/bin/atop"
+            '';
+            meta = {
+              description = "auth-router in Lean, compiled to a static binary by martel";
+              mainProgram = "auth-router";
+              platforms = [ "x86_64-linux" ];
+            };
+          };
         in
         {
           default = auth-router;
           inherit auth-router;
         }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 { inherit auth-router-lean; }
       );
 
       apps = forAllSystems (
@@ -195,6 +235,40 @@
         let
           pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
           pkgClosure = pkgs.closureInfo { rootPaths = [ pkg ]; };
+          lean = self.packages.${pkgs.stdenv.hostPlatform.system}.auth-router-lean;
+          leanClosure = pkgs.closureInfo { rootPaths = [ lean ]; };
+          leanChecks = {
+            e2e-lean = pkgs.runCommand "auth-router-lean-e2e"
+              {
+                nativeBuildInputs = [
+                  pkgs.python3
+                  pkgs.openssl
+                  pkgs.curl
+                  pkgs.binutils
+                  pkgs.glibc.bin
+                  pkgs.coreutils
+                ];
+              }
+              ''
+                env -i PATH="$PATH" TMPDIR="$TMPDIR" \
+                  python3 ${self}/tests/e2e.py ${lean}/bin/auth-router ${leanClosure}/total-nar-size ${leanClosure}/store-paths --lean
+                mkdir -p "$out"
+                echo "ok" > "$out/result"
+              '';
+            oracle-lean = pkgs.runCommand "auth-router-lean-oracle"
+              {
+                nativeBuildInputs = [
+                  pkgs.python3
+                  pkgs.binutils
+                ];
+              }
+              ''
+                env -i PATH="$PATH" TMPDIR="$TMPDIR" \
+                  python3 ${self}/tests/oracle.py ${lean}/bin/auth-router
+                mkdir -p "$out"
+                echo "ok" > "$out/result"
+              '';
+          };
         in
         {
           e2e = pkgs.runCommand "auth-router-e2e"
@@ -227,6 +301,7 @@
               echo "ok" > "$out/result"
             '';
         }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 leanChecks
       );
     };
 }

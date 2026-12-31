@@ -1,8 +1,12 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
-src=$here/../../src
-out=${1:?usage: build.sh OUTDIR [MBEDTLS_DIR]}
+out=${1:?usage: build.sh OUTDIR [MBEDTLS_DIR] [C_SRC]}
 mbed=${2:-$(dirname "$(dirname "$(ls -d /luin/pkgs/*-mbedtls-3*/include/mbedtls | head -1)")")}
+src=${3:-$here/../../src}
+if ! grep -q auth_google_stop "$src/store.h"; then
+  echo "build.sh: $src has no routing fixes; give the src folder of fix/c-routing-faults as C_SRC" >&2
+  exit 1
+fi
 mkdir -p "$out/obj"
 objs=
 for c in "$src"/*.c; do

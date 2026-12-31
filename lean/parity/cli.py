@@ -30,14 +30,8 @@ def same_holds(path, lean_rows, t0, args, stats):
         return
     for i, m, disabled in differing:
         key = (i, m, disabled)
-        refused_org = google(i) and m == "" and (i, "", True) in lean and lean[i, "", True][0] == 253402300799000 and "403" in args
         beside = (i, m, not disabled) in lean and (key not in c or (key in lean and (lean[key][1] == "reset" or lean[key][0] >= c[key][0])))
-        unpaid = google(i) and args[-1] == "402" and (i, "", True) in lean and lean[i, "", True][0] == 253402300799000
-        if unpaid:
-            stats["google_402_disables"] += 1
-        elif refused_org:
-            stats["google_org_refusal_disables"] += 1
-        elif beside:
+        if beside:
             stats["second_hold_kept_beside_disabled"] += 1
         else:
             stats["unexplained"] += 1
@@ -104,12 +98,13 @@ def sequence(binary, build, rng, steps, stats):
                         args += [flag, value]
                 p = c(*args, "--now-ms", str(now), "--json")
                 lean += [["route", str(i), pr, m] for i, (pr, m) in enumerate(routes)]
-                event("ask", str(now), exclude, prefer, top, rot, only)
-                unsigned = not p.stdout and "no signed-in antigravity-acp account" in p.stderr
-                assert unsigned or p.stdout.startswith("{"), (args, p.returncode, p.stdout, p.stderr)
-                reply = {"reason": "not_signed_in"} if unsigned else json.loads(p.stdout)
-                missed = {m for i, m in tell([["misses"]]) if google(i)}
-                asks.append((args, only, known.copy(), reply, routes, rot, missed))
+                event("ask", str(now), exclude, prefer, top, rot, only, "1" if args[0] == "route" else "0")
+                said = {"no signed-in antigravity-acp account": "not_signed_in", "--only": "unknown_only",
+                        "no other Google account": "sign_in"}
+                why = next((v for k, v in said.items() if not p.stdout and k in p.stderr), None)
+                assert why or p.stdout.startswith("{"), (args, p.returncode, p.stdout, p.stderr)
+                reply = {"reason": why, "error": p.stderr} if why else json.loads(p.stdout)
+                asks.append((args, only, known.copy(), reply, routes, rot, exclude))
                 replies += [x[2:] for x in tell(lean) if x[0] == "reply"]
                 lean = []
                 log.append(args)
@@ -184,21 +179,23 @@ def sequence(binary, build, rng, steps, stats):
             compare(*ask_, row, log, stats)
 
 
-def compare(args, only, names, c, routes, rot, missed, row, log, stats):
-    status, has, login, provider, model, rank, fallback, primary, retry, secs, ready, unsigned, disabled, held = row
+def compare(args, only, names, c, routes, rot, exclude, row, log, stats):
+    status, has, login, provider, model, rank, fallback, primary, retry, secs, ready, unsigned, disabled, held, stop = row
     stats["asks"] += 1
-    unknown = unmatched(only, {cid(p, n): p for n, p in names.items()}, {p for p, _ in routes})
+    unknown = unmatched(only, {cid(p, n): p for n, p in names.items()}, None if args[0] == "route" else {routes[0][0]})
     if unknown or status == "400":
-        if unknown and status == "400":
+        if unknown and status == "400" and c.get("reason") == "unknown_only":
             stats["unmatched_only_errors"] += 1
         else:
             stats["unexplained"] += 1
             print("args", args, "expected unmatched", unknown, "Lean", row)
         return
-    stats["disabled" if disabled == "1" else "unsigned" if unsigned == "1" else "ordered " * ("," in only) + status] += 1
-    bare = [x for x in only.split(",") if x and ":" not in x and x in names.values()]
+    why = {"2": "sign_in", "4": "refused_call", "5": "model_not_found"}.get(stop)
+    stats["disabled" if disabled == "1" else why or ("unsigned" if unsigned == "1" else "ordered " * ("," in only) + status)] += 1
     if unsigned == "1" or c.get("reason") == "not_signed_in":
         same = unsigned == "1" and c.get("reason") == "not_signed_in"
+    elif why == "sign_in" or c.get("reason") == "sign_in":
+        same = why == c.get("reason") == "sign_in" and held in c["error"]
     else:
         near = lambda a, b, slack: 0 <= a - int(b) <= slack if int(b) else a == 0
         forever = disabled == "1" and int(retry) == 24 * 60 * MIN
@@ -214,17 +211,13 @@ def compare(args, only, names, c, routes, rot, missed, row, log, stats):
             and str(c["ready_cnt"]) == ready
             and (c.get("reason") == "disabled") == (disabled == "1")
             and (disabled != "1" or c["held_id"] == held or (held.startswith(ACP) and c["held_id"].startswith(ACP)))
+            and (disabled == "1" or c.get("reason") == why and (not why or c["held_id"] == held))
         )
         if same and disabled == "1" and c["held_id"] != held:
             stats["held_id_names_the_first_report_in_c"] += 1
     if same:
         return
-    if bare:
-        stats["bare_only_differences"] += 1
-        return
-    asked_acp = any(p == ACP for p, _ in routes)
-    stopped = any(m in missed for p, m in routes if p == ACP)
-    if asked_acp and (stopped or names.get(rot) == ACP) and not (provider == ACP and model in missed):
+    if any(p == ACP for p, _ in routes) and (names.get(rot) == ACP or exclude == ACP):
         stats["google_turn_differences"] += 1
         return
     stats["unexplained"] += 1

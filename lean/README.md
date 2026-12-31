@@ -17,22 +17,26 @@ The decision in `src/policy.c`, plus the parts of `src/daemon.c` and `src/store.
 - `Daemon/Quota.lean`: the usage probes of `src/quota.c`. Each account is read by its own process of this program, so a slow provider does not stall the others; the daemon collects in a further process and keeps answering.
 - `Daemon/Atop.lean`: the table and full screen of `src/atop.c`, run by `quota` or by invoking the binary through a link named `atop`.
 
-Not Lean: `curl` (HTTPS), found on `PATH`. Building needs `martel` and `bot-tools` checked out beside this repo, as Noishe does; `martel` compiles `.lake/build/bin/auth-router-lean` to a static binary.
+Not Lean: `curl` (HTTPS), found on `PATH`. Building needs `martel` and `bot-tools` checked out beside this repo, as Noishe does; `martel` compiles `.lake/build/bin/auth-router-lean` to a static x86-64 binary. The flake builds it as `packages.x86_64-linux.auth-router-lean` from the pinned `martel` and `bot-tools` inputs, proofs included, and the checks `e2e-lean` and `oracle-lean` run it. The `bot-tools` input is a local repository until its `feat/files-listen` branch is pushed.
 
-Against the C code it differs on purpose:
+Routing answers as the C code with its routing fixes (`fix/c-routing-faults`):
 
-- A login whose renewal answers `invalid_grant` is set aside until it is signed in again or removed, and the request moves to the next ready login. Google logins (`antigravity-acp`, `google-antigravity`, `google-gemini-cli`) are the exception: all are held as disabled until `enable google`, and `enable google` is refused, naming the login, while a refused one is still there. `forget` does not clear a refusal.
-- Only a usage limit (429) moves from one Google login to another. A refused login, a 402, an organisation refusal (403) or a disabled hold on one of them shuts all three providers. While a refused login is stored, requests answer `sign_in` with `held_id` as the C code does, `--only` another account included. A `model_not_found` takes that model away from all Google logins. A login is not passed over because `rotate_from` named it or its provider was excluded. `--only`, `--prefer`, `--top` and the stored order still choose a login. Other providers, API keys included, are as before.
-- A signed-out Google login (it was signed in and its token is gone, it has a token that no sign-in is recorded for, or nothing on disk says whether it ever was) stops all of Google until it is signed in again or removed. Requests answer `sign_in` with `held_id`, `--only` another account is refused too, and `enable google` is refused, naming the login. A login that has never signed in (no token file, and its `crest-login.json` records no sign-in) is not a candidate and is skipped; named with `--only`, it answers `not_signed_in`.
-- A login and model can carry both a usage-limit hold and a disabled hold, so a 429 reported while it is disabled is kept and the longer one wins.
-- A request that waited for a renewal is decided again, so a hold placed meanwhile applies.
+- Google logins are the `acp` and `oauth` accounts of `antigravity-acp`, `google-antigravity` and `google-gemini-cli`. API keys of those providers are outside the rules below.
+- All of Google stops while, in this order of precedence: a Google login is switched off (a disabled hold, until `enable google`); a refused one is stored; a signed-out one is stored; a 402 or organisation refusal (403) holds one; or one has answered `model_not_found` for an asked model.
+- A refused Google login leaves no hold. The requests waiting on that renewal get an error. Signing it in again or removing it ends that stop and no other. `enable google` is refused while it is stored.
+- A refused login of another provider is set aside until it is signed in again, removed or forgotten, and requests move on.
+
+It differs on purpose:
+
+- Only a usage limit moves from one Google login to another. The C code also moves when `rotate_from` names the first login or `exclude_provider` names its provider; this code does not. `--only`, `--prefer`, `--top` and the stored order still choose a login.
+- A usage limit reported for a login that holds a disabled hold is kept beside it, and the longer one wins. The C code drops it.
+- No Google token is renewed while Google is stopped. The C daemon renews in the background.
 - Stopping the daemon leaves a running `curl` alone. It keeps the renewal lock until it ends, and whoever renews that login next uses its reply. Replies left on disk are otherwise recorded when the daemon starts.
-- `status` says `needs sign-in` for a refused login and `stopped` for the other Google logins while Google is off. `list` has the states `needs-sign-in` and `stopped`. `status` does not read the quota readings the C daemon caches.
-- `--only` takes ids of stored logins of an asked provider (`deepseek:d2`, or `deepseek` for the login of that name). Anything else, in a list too, is an error.
+- `status` does not read the quota readings the C daemon caches.
 
 ```sh
 lake build
-sh parity/build.sh OUT
+sh parity/build.sh OUT MBEDTLS C_SRC
 python3 parity/decide.py OUT 200000 1
 python3 parity/cli.py OUT 250 1
 python3 parity/refresh.py OUT
@@ -44,4 +48,4 @@ ln -s auth-router OUT/bin/atop && ln -s auth-router OUT/bin/crest-auth
 python3 ../tests/e2e.py OUT/bin/auth-router --lean
 ```
 
-`tests/e2e.py --lean` runs the built binary against fake providers, with the cases of the C code's routing fixes; the ones it does not pass yet are listed in `LEAN_GAPS` and printed as `NOT YET ON LEAN`. Without `--lean` it expects the behaviour of the C code in `src/`, which skips a signed-out Google login. `store.py` and `renew.py` run the built binary on fake logins: `store.py` against the C daemon on copies of the same state, `renew.py` against a stand-in token server, with `kill -9` during renewal.
+`C_SRC` is the `src` folder of the C code with the routing fixes; `parity/` compares against it. `tests/e2e.py --lean` runs the built binary against fake providers and adds the cases of the routing fixes. Without `--lean` it expects the behaviour of the C code in this repo's `src/`, which skips a signed-out Google login. `store.py` and `renew.py` run the built binary on fake logins: `store.py` against the C daemon on copies of the same state, `renew.py` against a stand-in token server, with `kill -9` during renewal.

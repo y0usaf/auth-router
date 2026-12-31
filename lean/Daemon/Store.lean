@@ -100,12 +100,14 @@ def saveOrder (dir : String) (names : List String) : IO Unit := do
 def holdKind : String → HoldKind
   | "disabled" => .disabled
   | "reset" => .reset
+  | "stop" => .stop
   | _ => .cool
 
 def holdWord : HoldKind → String
   | .disabled => "disabled"
   | .reset => "reset"
   | .cool => "cool"
+  | .stop => "stop"
 
 def holdRow (h : Hold) : String := s!"{h.id}\t{h.model}\t{h.ends}\t{holdWord h.kind}\n"
 
@@ -208,8 +210,7 @@ def authCred (dir name : String) (entry : Json) : IO (Option Cred) := do
   match entry.getStr "type" with
   | "api_key" => return some cred
   | "oauth" =>
-    let lost := google provider && entry.getStr "access" == "" && entry.getStr "refresh" == ""
-    return some { cred with kind := .oauth, sign := if lost then .out else .on, staleAt := staleAt provider .oauth (entry.getStr "access") (intAt entry "expires") }
+    return some { cred with kind := .oauth, staleAt := staleAt provider .oauth (entry.getStr "access") (intAt entry "expires") }
   | "acp" => return some { cred with kind := .acp, sign := ← acpSign dir name }
   | _ => return none
 
