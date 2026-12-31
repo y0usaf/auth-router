@@ -113,7 +113,7 @@ class World:
         out, _ = p.communicate(timeout=30)
         reply = json.loads(out)
         if not reply["ok"]:
-            return "error"
+            return str(reply.get("http_status", "error"))
         if reply.get("http_status") != 200:
             return f"{reply['http_status']}{' disabled' if reply.get('reason') == 'disabled' else ''}" if "http_status" in reply else "ok"
         return f"{reply['login_id']}={reply.get('access', '')}"

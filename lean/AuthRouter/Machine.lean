@@ -45,6 +45,7 @@ def classify (status : Nat) (error : String) (logout : Bool) (staleAt : Option I
 inductive Event
   | call (who : Caller) (cmd : Cmd)
   | renewed (id : String) (gen : Nat) (result : Renewal)
+  | early (id : String)
 
 structure Ask where
   tag : Nat
@@ -222,10 +223,18 @@ def finish (s : State) (now : Int) (id : String) (gen : Nat) (result : Renewal) 
     | .failed => (t, waiting.map fun a => .renewFailed a.tag id)
   else settleAll now none t waiting
 
+def renewEarly (s : State) (id : String) : State × List Output :=
+  match s.pool.find? (·.id == id) with
+  | some c =>
+    if s.renewing.any (·.1 == id) || s.refused.contains id || (googleId id && (googleOff s.toWorld).isSome) then (s, [])
+    else ({ s with renewing := (id, c.gen) :: s.renewing }, [.renew id c.gen])
+  | none => (s, [])
+
 def step (s : State) (now : Int) : Event → State × List Output
   | .call who cmd => if allowed who cmd then run1 s who now cmd else (s, [.denied])
   | .renewed id gen result =>
     if s.renewing.contains (id, gen) then finish s now id gen result else (s, [])
+  | .early id => renewEarly s id
 
 def run (s : State) : List (Int × Event) → State
   | [] => s

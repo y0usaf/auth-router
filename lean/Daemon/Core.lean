@@ -51,27 +51,42 @@ def event (dir : String) (m : Mem) (e : Event) (by_ : String := "") (waiting : L
 
 def target (c : Cred) : Target := { kind := c.kind, name := c.name, id := c.id, provider := c.provider }
 
+def lockFor (m : Mem) (id : String) (gen : Nat) : Option (Cred × Target) :=
+  (m.state.pool.find? (fun c => c.id == id && c.gen == gen)).map fun c => (c, target c)
+
+def prepare (dir : String) (m : Mem) (id : String) (t : Target) (lock : UInt32) (ahead : Int) : IO (Mem × Step) := do
+  let m ← reload dir m
+  let settled : Option Renewal :=
+    if m.state.refused.contains id then some .refused
+    else if googleId id && (googleOff m.state.toWorld).isSome then some (.renewed none)
+    else none
+  match settled with
+  | some result => pure (m, .done { result })
+  | none => pure (m, ← renew dir t lock (Int.ofNat (← Files.now)) ahead)
+
+def conclude (dir : String) (m : Mem) (id : String) (gen : Nat) (r : Renewed) : IO (Mem × List Output) := do
+  let m := match r.token with
+    | some (_, new) => if new == "" then m else { m with seen := (id, hash new, gen) :: m.seen }
+    | none => m
+  let (m, out) ← event dir m (.renewed id gen r.result) "invalid_grant"
+  if let some journal := r.journal then Disk.remove journal
+  return (m, out)
+
+def settleFlights (dir : String) : Nat → Step → IO Renewed
+  | _, .done r => pure r
+  | 0, .flying _ => Disk.fail "too many token requests for one renewal"
+  | n + 1, .flying f => do settleFlights dir n (← arrive dir f)
+
 def renewOne (dir : String) (m : Mem) (id : String) (gen : Nat) : IO (Mem × List Output × String) := do
-  let some c := m.state.pool.find? (fun c => c.id == id && c.gen == gen)
+  let some (_, t) := lockFor m id gen
     | do
       let (m, out) ← event dir m (.renewed id gen .failed)
       return (m, out, "the credential is gone")
-  let t := target c
   let lock ← takeLock s!"{dir}/{lockName t}" (6 * 60 * 50)
   try
-    let m ← reload dir m
-    let settled : Option Renewal :=
-      if m.state.refused.contains id then some .refused
-      else if googleId id && (googleOff m.state.toWorld).isSome then some (.renewed none)
-      else none
-    let r ← match settled with
-      | some result => pure { result }
-      | none => renew dir t lock (Int.ofNat (← Files.now))
-    let m := match r.token with
-      | some (_, new) => if new == "" then m else { m with seen := (id, hash new, gen) :: m.seen }
-      | none => m
-    let (m, out) ← event dir m (.renewed id gen r.result) "invalid_grant"
-    if let some journal := r.journal then Disk.remove journal
+    let (m, step_) ← prepare dir m id t lock 0
+    let r ← settleFlights dir 2 step_
+    let (m, out) ← conclude dir m id gen r
     return (m, out, r.why)
   finally Sys.closeFd lock
 

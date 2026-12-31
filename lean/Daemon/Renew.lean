@@ -92,12 +92,12 @@ def request (t : Target) (token : String) (withScope : Bool) : IO Request := do
   return made urlencoded (form [("grant_type", "refresh_token"), ("client_id", clientId t.provider), ("refresh_token", token)])
 
 def quoted (value : String) : IO String := do
-  if value.toList.any (·.toNat < 32) then Disk.fail "a control character in a token request"
+  if value.toList.any (·.toNat < 32) then Disk.fail "invalid token request: it holds a control character"
   pure ("\"" ++ (value.replace "\\" "\\\\" |>.replace "\"" "\\\"") ++ "\"")
 
 def config (r : Request) (journal : String) : IO String := do
   let set (key value : String) : IO String := do pure s!"{key} = {← quoted value}\n"
-  let mut text := "silent\nproto = \"=http,https\"\nnoproxy = \"*\"\nconnect-timeout = 20\nmax-time = 120\nwrite-out = \"%{http_code}\"\n"
+  let mut text := "silent\nshow-error\nproto = \"=http,https\"\nnoproxy = \"*\"\nconnect-timeout = 20\nmax-time = 120\nwrite-out = \"%{http_code}\"\n"
   for (key, value) in [("url", r.url), ("output", journal), ("user-agent", r.agent), ("header", s!"Content-Type: {r.type}"),
       ("header", "Accept: application/json"), ("header", "expect:"), ("data-raw", r.body)] do
     text := text ++ (← set key value)
@@ -120,11 +120,12 @@ abbrev Curl := IO.Process.Child { stdin := .inherit, stdout := .inherit, stderr 
 structure Running where
   child : Curl
   out : UInt32
+  err : UInt32
 
 def spawnCurl (text : String) (keep : UInt32) : IO Running := do
   let inp ← memory
   let out ← memory
-  let null := (← Disk.check "open /dev/null" (← Disk.opened "/dev/null" 1)).toUInt32
+  let err ← memory
   if !(← Sys.writeAll inp text.toUTF8) then Disk.fail "cannot prepare a token request"
   let _ ← Sys.call 8 inp.toUSize 0 0
   let old ← [0, 1, 2].mapM fun (std : USize) => do
@@ -132,26 +133,37 @@ def spawnCurl (text : String) (keep : UInt32) : IO Running := do
   try
     point 0 inp
     point 1 out
-    point 2 null
+    point 2 err
     inherited keep true
     let child ← IO.Process.spawn
       { cmd := "curl", args := #["-q", "-K", "-"], stdin := .inherit, stdout := .inherit, stderr := .inherit, setsid := true }
-    pure { child, out }
+    pure { child, out, err }
+  catch e =>
+    Sys.closeFd out
+    Sys.closeFd err
+    throw e
   finally
     inherited keep false
     for (std, fd) in old do
       point std fd
       Sys.closeFd fd
     Sys.closeFd inp
-    Sys.closeFd null
 
-def finishCurl (r : Running) : IO (UInt32 × Nat) := do
+def taken (fd : UInt32) : IO String := do
+  let _ ← Sys.call 8 fd.toUSize 0 0
+  let bytes ← Files.Disk.readAll fd .empty
+  Sys.closeFd fd
+  pure ((String.fromUTF8? bytes).getD "")
+
+def finishCurl (r : Running) : IO (UInt32 × Nat × String) := do
   let code ← r.child.wait
-  let status ← Files.Disk.readAll (← (do
-    let _ ← Sys.call 8 r.out.toUSize 0 0
-    pure r.out)) .empty
-  Sys.closeFd r.out
-  pure (code, (String.fromUTF8? status).bind (·.toNat?) |>.getD 0)
+  let status ← taken r.out
+  let said ← taken r.err
+  pure (code, status.toNat?.getD 0, said.trimAscii.toString)
+
+def curlTrouble (code : UInt32) (said : String) : String :=
+  let what := if code == 60 then "TLS certificate verification failed, " else if code == 18 then "truncated reply, " else ""
+  s!"no reply from the token server ({what}curl exit {code}){if said == "" then "" else ": " ++ said}"
 
 def base64 (s : String) : ByteArray :=
   let value (c : Char) : Option Nat :=
@@ -247,15 +259,20 @@ def applyReply (dir : String) (t : Target) (sent : String) (status : Option Nat)
     else pure (.failed s!"{t.name} was removed while refreshing")
   | other => pure other
 
-def send (dir : String) (t : Target) (sent : String) (lock : UInt32) (withScope : Bool) : IO Answered := do
+def launch (dir : String) (t : Target) (sent : String) (lock : UInt32) (withScope : Bool) : IO Running := do
   let journal := s!"{dir}/{journalName t sent}"
   let text ← config (← request t sent withScope) journal
   Disk.withFile journal 0x241 fun _ => pure ()
-  let (code, status) ← finishCurl (← spawnCurl text lock)
+  spawnCurl text lock
+
+def land (dir : String) (t : Target) (sent : String) (withScope : Bool) (running : Running) : IO Answered := do
+  let journal := s!"{dir}/{journalName t sent}"
+  let (code, status, said) ← finishCurl running
   if ← Disk.there journal then
     Disk.withFile journal 0 (Disk.sync journal)
     Disk.syncFolder journal
-  if status == 0 then return .failed s!"no reply from the token server (curl exit {code})"
+  if status == 0 then return .failed (curlTrouble code said)
+  if code != 0 then return .failed (curlTrouble code said)
   applyReply dir t sent (some status) withScope
 
 structure Renewed where
@@ -273,18 +290,38 @@ def outcome (dir : String) (t : Target) (sent : String) (a : Answered) : Renewed
   | .failed why => { result := .failed, why, journal }
   | .rescope => { result := .failed, why := "invalid_scope", journal }
 
-def renew (dir : String) (t : Target) (lock : UInt32) (now : Int) : IO Renewed := do
-  let some first ← stored dir t | return { result := .failed, why := s!"{t.name} was removed while waiting to refresh" }
+structure Flight where
+  target : Target
+  sent : String
+  lock : UInt32
+  withScope : Bool
+  running : Running
+
+inductive Step
+  | done (renewed : Renewed)
+  | flying (flight : Flight)
+
+def fly (dir : String) (t : Target) (sent : String) (lock : UInt32) (withScope : Bool) : IO Step := do
+  pure (.flying { target := t, sent, lock, withScope, running := ← launch dir t sent lock withScope })
+
+def renew (dir : String) (t : Target) (lock : UInt32) (now : Int) (ahead : Int := 0) : IO Step := do
+  let gone : Step := .done { result := .failed, why := s!"{t.name} was removed while waiting to refresh" }
+  let some first ← stored dir t | return gone
   if ← Disk.there s!"{dir}/{journalName t first.refresh}" then
     match ← applyReply dir t first.refresh none false with
-    | .refused => return outcome dir t first.refresh .refused
+    | .refused => return .done (outcome dir t first.refresh .refused)
     | _ => Disk.remove s!"{dir}/{journalName t first.refresh}"
-  let some have_ ← stored dir t | return { result := .failed, why := s!"{t.name} was removed while waiting to refresh" }
-  if !(have_.staleAt.any (· ≤ now)) then
-    return { result := .renewed have_.staleAt, token := some (first.refresh, have_.refresh) }
-  if have_.refresh == "" then return { result := .failed, why := s!"{t.name} has expired and has no refresh token" }
-  match ← send dir t have_.refresh lock true with
-  | .rescope => return outcome dir t have_.refresh (← send dir t have_.refresh lock false)
-  | a => return outcome dir t have_.refresh a
+  let some have_ ← stored dir t | return gone
+  if !(have_.staleAt.any (· ≤ now + ahead)) then
+    return .done { result := .renewed have_.staleAt, token := some (first.refresh, have_.refresh) }
+  if have_.refresh == "" then return .done { result := .failed, why := s!"{t.name} has expired and has no refresh token" }
+  fly dir t have_.refresh lock true
+
+def arrive (dir : String) (f : Flight) : IO Step := do
+  match ← land dir f.target f.sent f.withScope f.running with
+  | .rescope =>
+    if f.withScope then fly dir f.target f.sent f.lock false
+    else pure (.done (outcome dir f.target f.sent .rescope))
+  | a => pure (.done (outcome dir f.target f.sent a))
 
 end Daemon

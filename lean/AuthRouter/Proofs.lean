@@ -353,6 +353,17 @@ theorem settleAll_reply {now fresh t ans} : ∀ (asks : List Ask) (s : State),
     · obtain ⟨b, mem, tag, eq⟩ := ih _ h
       exact ⟨b, List.mem_cons_of_mem _ mem, tag, by rw [eq, settle_world]⟩
 
+theorem renewEarly_keeps (s : State) (id : String) :
+    (renewEarly s id).1.toWorld = s.toWorld ∧ (renewEarly s id).1.pending = s.pending := by
+  unfold renewEarly
+  repeat' split
+  all_goals exact ⟨rfl, rfl⟩
+
+theorem renewEarly_never_replies {s : State} {id t ans} : Output.reply t ans ∉ (renewEarly s id).2 := by
+  unfold renewEarly
+  repeat' split
+  all_goals simp
+
 def lookTime : Event → Int → Int
   | .call who (.ask _ _ at_), now => lookAt who at_ now
   | _, now => now
@@ -392,6 +403,7 @@ theorem step_reply {s now e t ans} (h : Output.reply t ans ∈ (step s now e).2)
         exact ⟨a.req, by rw [settleAll_world]; exact eq⟩
     · have unknown : (id, gen) ∉ s.renewing := by simpa using known
       simp [step, unknown] at h
+  | early id => exact absurd h renewEarly_never_replies
 
 theorem every_login_handed_out_is_ready {s now e t c f p n}
     (h : Output.reply t (.give c f p n) ∈ (step s now e).2) :
@@ -506,6 +518,9 @@ theorem google_stays_off {s now e} (off : GoogleOff s) (notEnable : e ≠ .call 
         exact kept
     · simp only [step, known, Bool.false_eq_true, ↓reduceIte]
       exact off
+  | early id =>
+    simp only [step, GoogleOff, (renewEarly_keeps s id).1]
+    exact off
 
 theorem google_stays_off_forever : ∀ (events : List (Int × Event)) (s : State), GoogleOff s →
     (∀ x ∈ events, x.2 ≠ .call .full .enableGoogle) → GoogleOff (run s events) := by
@@ -784,6 +799,22 @@ theorem shutIfGoogle_sound {s : State} {now id result} (sound : Sound s) :
   unfold shutIfGoogle
   split <;> exact sound
 
+theorem renewEarly_sound {s : State} {id} (sound : Sound s) : Sound (renewEarly s id).1 := by
+  unfold renewEarly
+  split
+  · split
+    · exact sound
+    · rename_i idle
+      simp only [Bool.or_eq_true, not_or] at idle
+      refine ⟨?_, fun b mem => ?_⟩
+      · simp only [List.map_cons, List.nodup_cons]
+        refine ⟨fun inside => idle.1.1 ?_, sound.1⟩
+        obtain ⟨x, inside, same⟩ := List.mem_map.mp inside
+        exact List.any_eq_true.mpr ⟨x, inside, by simpa using same⟩
+      · simp only [List.map_cons, List.mem_cons]
+        exact .inr (sound.2 b mem)
+  · exact sound
+
 theorem step_sound {s now e} (sound : Sound s) : Sound (step s now e).1 := by
   cases e with
   | call who cmd =>
@@ -815,6 +846,7 @@ theorem step_sound {s now e} (sound : Sound s) : Sound (step s now e).1 := by
       · exact settleAll_sound _ _ kept
     · simp only [step, known, Bool.false_eq_true, ↓reduceIte]
       exact sound
+  | early id => exact renewEarly_sound sound
 
 theorem never_two_renewals_and_no_orphans : ∀ (events : List (Int × Event)) (s : State),
     Sound s → Sound (run s events) := by
@@ -1040,6 +1072,7 @@ theorem trouble_stops {s now e id model} (bad : trouble s e = some (id, model))
       simp only [Stopped, ↓reduceIte]
       exact refused_google_login_shuts_google known isGoogle
     | _ => simp [trouble] at bad
+  | early login => simp [trouble] at bad
 
 theorem step_keeps_missing {s : State} {now e model m} (other : lifts model e = false) (some_ : model ≠ "")
     (mem : m ∈ s.missing) : m ∈ (step s now e).1.missing := by
@@ -1081,6 +1114,10 @@ theorem step_keeps_missing {s : State} {now e model m} (other : lifts model e = 
         exact mem
     · simp only [step, known, Bool.false_eq_true, ↓reduceIte]
       exact mem
+  | early id =>
+    simp only [step]
+    rw [(renewEarly_keeps s id).1]
+    exact mem
 
 theorem stopped_step {s : State} {now e model} (stopped : Stopped s model) (other : lifts model e = false) :
     Stopped (step s now e).1 model := by
@@ -1116,6 +1153,7 @@ theorem another_google_login_only_after_a_usage_limit {s : State} {now later bad
     refine Bool.eq_false_iff.mpr fun lifting => ?_
     cases e with
     | renewed => simp [lifts] at lifting
+    | early => simp [lifts] at lifting
     | call who cmd =>
       cases who <;> cases cmd <;> simp [lifts] at lifting
       all_goals
@@ -1207,6 +1245,10 @@ theorem refusal_stays {s : State} {now e id} (refused : id ∈ s.refused)
         exact refused
     · simp only [step, known, Bool.false_eq_true, ↓reduceIte]
       exact refused
+  | early login =>
+    simp only [step]
+    rw [(renewEarly_keeps s login).1]
+    exact refused
 
 theorem refused_google_login_keeps_google_off {id} (isGoogle : googleId id = true) :
     ∀ (events : List (Int × Event)) (s : State), GoogleOff s → id ∈ s.refused →

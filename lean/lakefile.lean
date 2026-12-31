@@ -35,4 +35,5 @@ target «auth-router-lean» pkg : System.FilePath := do
       proc { cmd := files[2]!.toString, args := #["--module", "Router", "--entry", "main", "-o", lir], env } (quiet := true)
       proc { cmd := files[1]!.toString, args := #["lean-build", lir, "--auto-hooks", "-o", out.toString] } (quiet := true)
       IO.FS.removeFile lir
+      proc { cmd := "ln", args := #["-sfn", "auth-router-lean", (pkg.binDir / "crest-auth").toString] }
     pure out
