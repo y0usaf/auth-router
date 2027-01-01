@@ -469,7 +469,8 @@ def handle (dir : String) (m : Mem) (who : Caller) (info : Info) (req : Json) : 
         let provider := (held.map (·.provider)).getD acp
         let why := if m.state.refused.contains id then "Google refused this login (invalid_grant)"
           else "this login needs sign-in (signed out)"
-        Disk.fail (s!"{id}: {why}, so Google stays stopped; sign it in again (auth-router login {provider} {name}) " ++
+        let how := if provider == acp then s!"(auth-router login {provider} {name})" else "with the program that first signed it in"
+        Disk.fail (s!"{id}: {why}, so Google stays stopped; sign it in again {how} " ++
           s!"or remove it (auth-router remove {name})")
     done m [("enabled", .arr (ended.map fun id => enc id))]
   | "unavail" =>

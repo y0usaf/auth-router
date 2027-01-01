@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -3303,7 +3304,8 @@ def start_refusing_token_server():
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
             if body.startswith("{"):
-                ref = json.loads(body)["refresh_token"]
+                sent = json.loads(body)
+                ref = sent.get("refresh_token") or sent["code"]
             else:
                 ref = dict(p.split("=", 1) for p in body.split("&"))["refresh_token"]
             state["hits"].append(ref)
@@ -3735,7 +3737,7 @@ def test_enable_google_keeps_refused_stopped(bin_path, tmp_dir):
                 r.cli("cool", "antigravity-acp:agy1", "1h", "--reason", "disabled")
                 p = r.cli("enable", "google", check=False)
                 assert p.returncode != 0, p
-                for part in ("google-antigravity:ag1", "auth-router login google-antigravity ag1", "auth-router remove ag1"):
+                for part in ("google-antigravity:ag1", "with the program that first signed it in", "auth-router remove ag1"):
                     assert part in p.stderr, p.stderr
                 for provider in GOOGLE:
                     got = r.ask(provider)
@@ -3845,8 +3847,10 @@ def test_only_cannot_pass_a_stopped_google_login(bin_path, tmp_dir):
                         assert health[other] == f"stopped: {victim} needs sign-in", (state, other, health)
                 p = r.cli("enable", "google", check=False)
                 said = "Google refused this login (invalid_grant)" if refused else "this login needs sign-in (signed out)"
+                how = (f"(auth-router login antigravity-acp {name})" if creds[name]["provider"] == "antigravity-acp"
+                       else "with the program that first signed it in")
                 assert (p.returncode, p.stderr) == (1, f"auth-router: {victim}: {said}, so Google stays stopped; sign it in again "
-                        f"(auth-router login {creds[name]['provider']} {name}) or remove it (auth-router remove {name})\n"), (state, p)
+                        f"{how} or remove it (auth-router remove {name})\n"), (state, p)
                 assert r.token["hits"] == (["ref-ag1"] if refused else []), (state, r.token["hits"])
             finally:
                 r.close()
@@ -3987,13 +3991,13 @@ def test_sign_in_link_keeps_a_renewed_sign_in(bin_path, tmp_dir):
                 f.write(f"a\taccess-2\tref-2\t{FAR}\t0\t\n")
             fcntl.flock(held, fcntl.LOCK_UN)
             out, _ = p.communicate(timeout=10)
-        assert p.returncode == 0 and "https://" in out, out
+        assert p.returncode == 0 and "crest-auth login anthropic a\n" in out, out
         with open(path) as f:
             row = f.read().rstrip("\n").split("\t")
         assert row[:5] == ["a", "access-2", "ref-2", str(FAR), "0"] and row[5], row
     finally:
         r.close()
-    print("PASS a sign-in link keeps the tokens that were renewed meanwhile")
+    print("PASS a sign-in that cannot listen keeps the tokens that were renewed meanwhile")
 
 
 def test_sign_in_without_a_token_keeps_the_stored_one(bin_path, tmp_dir):
@@ -4024,6 +4028,54 @@ def test_sign_in_without_a_token_keeps_the_stored_one(bin_path, tmp_dir):
         srv.server_close()
         r.close()
     print("PASS a sign-in reply without an access token leaves the stored sign-in")
+
+
+def test_named_commands_are_accepted(bin_path, tmp_dir):
+    def named(text):
+        found = re.findall(r"\b(crest-auth|auth-router) ((?:login|remove)\b[^)\n]*)", text)
+        return [(program, re.sub(r" again\b.*", "", rest).split()) for program, rest in found]
+
+    def start(command, port="0"):
+        program, args = command
+        return subprocess.Popen([os.path.join(os.path.dirname(bin_path), program), "--direct", *args],
+                                env={**r.env, "CREST_AUTH_PORT": port}, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def paste(command, state=None):
+        p = start(command)
+        link = p.stdout.readline()
+        if not link.startswith("https://claude.ai/"):
+            raise AssertionError((command, link, p.communicate(timeout=10)))
+        state = state or link.strip().split("&state=")[1]
+        out, err = p.communicate(f"http://localhost/callback?code=c1&state={state}\n", timeout=10)
+        return p.returncode, out, err
+
+    creds = {"ag1": {"provider": "google-antigravity", "type": "oauth", "access": "old-ag1", "refresh": "ref-ag1", "expires": 1000}}
+    r = FakeRouter(bin_path, tmp_dir, "named_commands", False, creds=creds)
+    try:
+        with socket.create_server(("127.0.0.1", 0)) as busy:
+            out, err = start(("crest-auth", ["login", "anthropic", "openai"]), str(busy.getsockname()[1])).communicate(timeout=10)
+        [command] = named(out)
+        rc, out, err = paste(command, "wrong")
+        assert rc == 1 and "state mismatch" in err, (rc, out, err)
+        [command] = named(err)
+        rc, out, err = paste(command)
+        assert rc == 0 and "openai\tready" in out, (rc, out, err)
+        with open(os.path.join(r.state, "logins")) as f:
+            assert f.read().split("\t")[:3] == ["openai", "new-c1", "next-c1"]
+
+        r.token["plan"] = {"ref-ag1": 400}
+        assert "invalid_grant" in r.ask("google-antigravity")["error"]
+        commands = named(r.cli("enable", "google", check=False).stderr)
+        assert commands
+        for command in commands:
+            p = start(command)
+            out, err = p.communicate(timeout=10)
+            assert p.returncode == 0, (command, out, err)
+        r.cli("enable", "google")
+    finally:
+        r.close()
+    print("PASS the commands that sign-in and enable google tell a person to run are accepted and finish the job")
 
 
 def main():
@@ -4078,6 +4130,7 @@ def main():
             test_late_reply_keeps_the_newer_sign_in(bin_path, tmp)
             test_sign_in_link_keeps_a_renewed_sign_in(bin_path, tmp)
             test_sign_in_without_a_token_keeps_the_stored_one(bin_path, tmp)
+            test_named_commands_are_accepted(bin_path, tmp)
     print("ALL E2E PASSED")
 
 

@@ -310,7 +310,7 @@ def main():
             w.op(**request)
             continue
         error = w.error(**request)
-        assert all(x in error for x in ("google-antigravity:g1", "auth-router login google-antigravity g1", "auth-router remove g1")), error
+        assert all(x in error for x in ("google-antigravity:g1", "with the program that first signed it in", "auth-router remove g1")), error
     check("still stopped", [w.lean("google-antigravity"), w.server.hits], ["404", ["g1"]])
     entries = json.loads(w.read("auth.json"))
     entries["g1"].update(access="signed-again", refresh="ref-g1-7", expires=FAR)

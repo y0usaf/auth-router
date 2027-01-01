@@ -229,15 +229,15 @@ def anthropicLogin (name : String) : IO Unit := do
   let dir ← stateDir
   makeFolders dir
   if !(← loadLogins dir).any (·.name == name) && (← loadAuth dir).any (·.1 == name) then Disk.fail s!"a provider credential already uses {name}"
+  let again := s!"crest-auth login anthropic {name}"
   let verifier ← randomWord 32
   let challenge := challengeOf verifier
   match ← listenTcp "127.0.0.1" (← port "CREST_AUTH_PORT" 53692) with
   | .error why =>
     storeLogin dir name fun old =>
       { old.getD { name, access := "", refresh := "", expires := 0, verifier } with verifier }
-    say s!"The browser cannot call back here ({why}), so sign in by copying the code instead."
-    say (authorizeLink "https://platform.claude.com/oauth/code/callback" challenge verifier)
-    say s!"Open the link, sign in, then run: crest-auth login {name} CODE"
+    say s!"The browser cannot call back here ({why})."
+    say s!"Free that port, or set CREST_AUTH_PORT to another one (0 takes any free port), then run: {again}"
   | .ok (fd, bound) =>
     let redirect := s!"http://localhost:{bound}/callback"
     say (authorizeLink redirect challenge verifier)
@@ -245,9 +245,9 @@ def anthropicLogin (name : String) : IO Unit := do
     let heard ← try callbackWait fd "/callback" ((← IO.monoMsNow) + loginWaitMs) true .empty
       finally Sys.closeFd fd
     let some query := heard
-      | Disk.fail s!"nothing arrived in {loginWaitMs / 60000} minutes; run crest-auth login {name} again"
+      | Disk.fail s!"nothing arrived in {loginWaitMs / 60000} minutes; run {again} again"
     let (code, state) ← parsedCode query verifier
-    if state != verifier then Disk.fail "OAuth state mismatch; run crest-auth login again and use the newest link"
+    if state != verifier then Disk.fail s!"OAuth state mismatch; run {again} again and use the newest link"
     exchangeCode name verifier code redirect
 
 def saveOAuth (provider name access refresh : String) (expires : Int) (extra : List (String × Json)) : IO Unit := do
@@ -313,7 +313,6 @@ def cursorStart (name : String) : IO Device := do
 def flowStart (provider name : String) : IO Device := do
   if provider == "cursor" then return ← cursorStart name
   let url ← deviceUrl provider
-  if url == "" then Disk.fail s!"{provider}: no frontend sign-in flow yet; run crest-auth login {provider}"
   let reply ← match ← http url formHeaders (some (form [("client_id", clientId provider)])) with
     | .ok r => pure r
     | .error e => Disk.fail s!"{provider}: {e}"
