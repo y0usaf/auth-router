@@ -3791,11 +3791,14 @@ def test_only_unknown_name_is_an_error(bin_path, tmp_dir):
                 p = r.cli(*args, check=False)
                 assert p.returncode != 0 and "sk-" not in p.stdout + p.stderr, (args, p)
             assert r.ask("deepseek", "--only", "deepseek:d2")["key"] == "sk-d2"
+            for name, known in (("d2", True), ("xai:x1", True), ("deepsek:d2", False), ("d2 ", False), ("vercel:nosuch", False)):
+                p = r.cli("cool", name, "never-used", "1s")
+                assert json.loads(p.stdout)["ok"] and ("not in auth-router list" in p.stderr) != known, (name, p)
             got = json.loads(r.cli("route", "deepseek:m", "--only", "xai:x1", "--json").stdout)
             assert got["login_id"] == "deepseek", got
         finally:
             r.close()
-    print("PASS --only that names no login is an error, never another login")
+    print("PASS --only that names no login is an error, never another login, and cool says when nobody has the name")
 
 def test_only_cannot_pass_a_stopped_google_login(bin_path, tmp_dir):
     creds = {n: {"provider": "antigravity-acp", "type": "acp"} for n in ("agy1", "agy3")}

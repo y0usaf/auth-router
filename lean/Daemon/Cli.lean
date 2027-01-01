@@ -11,8 +11,8 @@ def usage : String :=
   "  add <provider> [name] <key> | remove <name> | order <name...> | top <name> | rotate [provider]\n" ++
   "  cool <id> [model] <duration|ms> [--status N] [--reason disabled]\n" ++
   "  enable google           ends the disabled hold on every Google account. No bot runs it without y0usaf's explicit yes.\n" ++
-  "  token <provider> [model] [--prefer ID] [--top ID] [--rotate-from ID] [--only ID[,ID...]] [--now-ms MS] [--json]\n" ++
-  "  route <provider:model ...> [--exclude-provider P] [--prefer ID] [--top ID] [--rotate-from ID] [--only ID] [--now-ms MS] [--json]\n" ++
+  "  token <provider> [model] [--prefer NAME] [--top NAME] [--rotate-from NAME] [--only ID[,ID...]] [--now-ms MS] [--json]\n" ++
+  "  route <provider:model ...> [--exclude-provider P] [--prefer NAME] [--top NAME] [--rotate-from NAME] [--only ID] [--now-ms MS] [--json]\n" ++
   "  login [provider] <name>   sign in: anthropic, antigravity-acp, stencil or a device-code provider\n" ++
   "  acp-confirm <name> <email>\n" ++
   "  quota [--json]          (also installed as atop: live quota table)\n" ++
@@ -217,6 +217,12 @@ def run (o : Options) (command : String) (rest : List String) : IO UInt32 := do
     let reply ← checked o (wire "cool" ([("id", enc id), ("model", enc model), ("duration", enc duration),
       ("status", num status)] ++ if reason == "" then [] else [("reason", enc reason)]))
     echo reply
+    try
+      (← IO.getStdout).flush
+      let all ← ask o (wire "list" [])
+      if okay all && !((Json.obj all).items "credentials").any fun c => c.getStr "id" == id || c.getStr "name" == id then
+        complain s!"note: '{id}' is not in auth-router list"
+    catch _ => pure ()
     return 0
   | "token" =>
     let p := picking false rest {}
