@@ -10,11 +10,6 @@ structure Target where
   id : String
   provider : String
 
-structure Grant where
-  access : String
-  refresh : String
-  expires : Int
-
 inductive Answered
   | granted (grant : Grant)
   | refused
@@ -228,35 +223,38 @@ def answered (t : Target) (status : Option Nat) (body : ByteArray) (received : I
               else received + (wholeAt j "expires_in").getD 3600 * 1000 }
   | none => .failed s!"HTTP {status.getD 0}: invalid JSON"
 
-structure Stored where
-  refresh : String
-  staleAt : Option Int
+def grantOf (j : Json) : Grant := { access := j.getStr "access", refresh := j.getStr "refresh", expires := intAt j "expires" }
 
-def stored (dir : String) (t : Target) : IO (Option Stored) := do
-  if t.kind == .login then
-    pure (((← loadLogins dir).find? (·.name == t.name)).map fun l =>
-      { refresh := l.refresh, staleAt := staleAt "anthropic" .login l.access l.expires })
-  else
-    pure (((← loadAuth dir).find? (·.1 == t.name)).map fun (_, e) =>
-      { refresh := e.getStr "refresh", staleAt := staleAt t.provider .oauth (e.getStr "access") (intAt e "expires") })
+def withGrant (fields : List (String × Json)) (g : Grant) : Json :=
+  .obj (put (put (put fields "access" (.str g.access)) "refresh" (.str g.refresh)) "expires" (.num g.expires))
 
-def save (dir : String) (t : Target) (sent : String) (g : Grant) : IO Bool := do
+def stored (dir : String) (t : Target) : IO (Option Grant) := do
+  if t.kind == .login then pure (((← loadLogins dir).find? (·.name == t.name)).map (·.toGrant))
+  else pure (((← loadAuth dir).find? (·.1 == t.name)).map fun (_, e) => grantOf e)
+
+def startedFrom (journal sent : String) : IO Grant := do
+  let noted := (← Disk.read s!"{journal}.from").bind Json.readBytes
+  pure ((noted.map grantOf).getD { access := "", refresh := sent, expires := 0 })
+
+def discard (journal : String) : IO Unit := do
+  Disk.remove journal
+  Disk.remove s!"{journal}.from"
+
+def save (dir : String) (t : Target) (started g : Grant) : IO Bool := do
   if t.kind == .login then
     locked dir "logins.lock" do
       let logins ← loadLogins dir
       if !logins.any (·.name == t.name) then return false
-      if logins.any fun l => l.name == t.name && l.refresh == sent then
-        saveLogins dir (logins.map fun l =>
-          if l.name == t.name then { l with access := g.access, refresh := g.refresh, expires := g.expires } else l)
+      saveLogins dir (logins.map fun l =>
+        if l.name == t.name then { l with toGrant := afterReply started l.toGrant g } else l)
       return true
   else
     locked dir "auth.json.lock" do
       let auth ← loadAuth dir
       let some (_, entry) := auth.find? (·.1 == t.name) | return false
       let .obj fields := entry | return false
-      if entry.getStr "refresh" == sent then
-        saveAuth dir (put auth t.name (.obj (put (put (put fields
-          "access" (.str g.access)) "refresh" (.str g.refresh)) "expires" (.num g.expires))))
+      let next := afterReply started (grantOf entry) g
+      if next != grantOf entry then saveAuth dir (put auth t.name (withGrant fields next))
       return true
 
 def received (path : String) : IO Int := do
@@ -266,9 +264,11 @@ def received (path : String) : IO Int := do
 def applyReply (dir : String) (t : Target) (sent : String) (status : Option Nat) (withScope : Bool) : IO Answered := do
   let journal := s!"{dir}/{journalName t sent}"
   let some body ← Disk.read journal | return .failed "no reply from the token server"
+  let started ← startedFrom journal sent
   match answered t status body (← received journal) sent withScope with
+  | .refused => pure (((← stored dir t).filter (· != started)).elim .refused .granted)
   | .granted g =>
-    if ← save dir t sent g then pure (.granted g)
+    if ← save dir t started g then pure (.granted g)
     else pure (.failed s!"{t.name} was removed while refreshing")
   | other => pure other
 
@@ -323,11 +323,13 @@ def renew (dir : String) (t : Target) (lock : UInt32) (now : Int) (ahead : Int :
   if ← Disk.there s!"{dir}/{journalName t first.refresh}" then
     match ← applyReply dir t first.refresh none false with
     | .refused => return .done (outcome dir t first.refresh .refused)
-    | _ => Disk.remove s!"{dir}/{journalName t first.refresh}"
+    | _ => discard s!"{dir}/{journalName t first.refresh}"
   let some have_ ← stored dir t | return gone
-  if !(have_.staleAt.any (· ≤ now + ahead)) then
-    return .done { result := .renewed have_.staleAt, token := some (first.refresh, have_.refresh) }
+  let stale := staleAt t.provider t.kind have_.access have_.expires
+  if !(stale.any (· ≤ now + ahead)) then
+    return .done { result := .renewed stale, token := some (first.refresh, have_.refresh) }
   if have_.refresh == "" then return .done { result := .failed, why := s!"{t.name} has expired and has no refresh token" }
+  writeText s!"{dir}/{journalName t have_.refresh}.from" ((withGrant [] have_).text true)
   fly dir t have_.refresh lock true
 
 def arrive (dir : String) (f : Flight) : IO Step := do

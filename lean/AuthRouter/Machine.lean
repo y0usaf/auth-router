@@ -42,6 +42,17 @@ def classify (status : Nat) (error : String) (logout : Bool) (staleAt : Option I
   else if 200 ≤ status ∧ status < 300 then .renewed staleAt
   else .failed
 
+structure Grant where
+  access : String
+  refresh : String
+  expires : Int
+  deriving DecidableEq
+
+def afterReply (started now reply : Grant) : Grant :=
+  if now = started then reply
+  else if now.refresh = started.refresh then { now with refresh := reply.refresh }
+  else now
+
 inductive Event
   | call (who : Caller) (cmd : Cmd)
   | renewed (id : String) (gen : Nat) (result : Renewal)

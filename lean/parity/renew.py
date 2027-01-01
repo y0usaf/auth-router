@@ -234,7 +234,7 @@ def main():
     first = w.start(op="token", provider="anthropic")
     assert w.server.arrived.wait(10)
     check("no secret in argv", [c[1][1:] for c in w.curls()], [[b"-q", b"-K", b"-"]])
-    check("journal is private", [os.stat(w.path(n)).st_mode & 0o777 for n in w.journals()], [0o600])
+    check("journal is private", [os.stat(w.path(n)).st_mode & 0o777 for n in w.journals()], [0o600, 0o600])
     second = w.start(op="token", provider="anthropic")
     time.sleep(0.3)
     w.server.gate.set()

@@ -70,7 +70,7 @@ def conclude (dir : String) (m : Mem) (id : String) (gen : Nat) (r : Renewed) : 
     | some (_, new) => if new == "" then m else { m with seen := (id, hash new, gen) :: m.seen }
     | none => m
   let (m, out) ← event dir m (.renewed id gen r.result)
-  if let some journal := r.journal then Disk.remove journal
+  if let some journal := r.journal then discard journal
   return (m, out)
 
 def settleFlights (dir : String) : Nat → Step → IO Renewed
@@ -113,7 +113,7 @@ def recoverOne (dir : String) (m : Mem) (c : Cred) : IO Mem := do
     let m ← match ← applyReply dir t token none false with
       | .refused => pure (← event dir m (.renewed c.id c.gen .refused) "" [(c.id, c.gen)]).1
       | _ => pure m
-    Disk.remove journal
+    discard journal
     return m
   finally Sys.closeFd lock
 

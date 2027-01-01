@@ -7,11 +7,8 @@ namespace Daemon
 
 open AuthRouter Tsp Files
 
-structure Login where
+structure Login extends Grant where
   name : String
-  access : String
-  refresh : String
-  expires : Int
   verifier : String
 
 structure Snapshot where

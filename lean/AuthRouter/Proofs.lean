@@ -888,4 +888,17 @@ theorem never_signed_in_login_is_skipped {w now req} {c : Cand} (asked : c.route
     ⟨asked, notExcluded, stored, provider, admitted, fun _ => free, ready, turn⟩
   exact ⟨d, f, p, n, give, by simpa [Cred.signed] using (ready_usable (choose_serves give).ready).1⟩
 
+theorem late_reply_never_replaces_a_newer_sign_in {started now reply : Grant} (newer : now ≠ started) :
+    (afterReply started now reply).access = now.access ∧ (afterReply started now reply).expires = now.expires ∧
+      (now.refresh ≠ started.refresh → afterReply started now reply = now) := by
+  grind [afterReply]
+
+theorem reply_to_the_stored_sign_in_is_stored (now reply) : afterReply now now reply = reply := by
+  simp [afterReply]
+
+theorem working_refresh_token_is_never_lost {started now reply : Grant} {works : String → Prop}
+    (issued : works reply.refresh) (stored : now.refresh ≠ started.refresh → works now.refresh) :
+    works (afterReply started now reply).refresh := by
+  grind [afterReply]
+
 end AuthRouter

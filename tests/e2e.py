@@ -3293,7 +3293,7 @@ class Listener(socket.socket):
 
 
 def start_refusing_token_server():
-    state = {"plan": {}, "hits": [], "gates": {}, "arrived": threading.Event(), "gate": threading.Event()}
+    state = {"plan": {}, "kept": set(), "hits": [], "gates": {}, "arrived": threading.Event(), "gate": threading.Event()}
     state["gate"].set()
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -3311,7 +3311,7 @@ def start_refusing_token_server():
             state["gates"].get(ref, state["gate"]).wait(10)
             status = state["plan"].get(ref, 200)
             reply = {
-                200: {"access_token": f"new-{ref}", "refresh_token": f"next-{ref}", "expires_in": 3600},
+                200: {"access_token": f"new-{ref}", "refresh_token": ref if ref in state["kept"] else f"next-{ref}", "expires_in": 3600},
                 400: {"error": "invalid_grant", "error_description": "Refresh token not found or invalid"},
                 500: {"error": "server_error"},
             }[status]
@@ -3881,6 +3881,151 @@ def test_google_moves_only_at_a_usage_limit(bin_path, tmp_dir):
     print("PASS --rotate-from and --exclude-provider never move to another Google login; a usage limit does")
 
 
+def late_reply_case(bin_path, tmp_dir, provider, reply, mode):
+    def put(access, refresh, expires):
+        if provider == "anthropic":
+            path, text = "logins", f"a\t{access}\t{refresh}\t{expires}\t0\t\n"
+        else:
+            path = "auth.json"
+            text = json.dumps({"a": {"provider": provider, "type": "oauth", "access": access, "refresh": refresh, "expires": expires}})
+        with open(os.path.join(r.state, path), "w") as f:
+            f.write(text)
+
+    def stored():
+        if provider == "anthropic":
+            with open(os.path.join(r.state, "logins")) as f:
+                _, access, refresh, expires, _, _ = f.read().rstrip("\n").split("\t")
+            return access, refresh, int(expires)
+        with open(os.path.join(r.state, "auth.json")) as f:
+            entry = json.load(f)["a"]
+        return entry["access"], entry["refresh"], entry["expires"]
+
+    def reply_on_disk():
+        names = [n for n in os.listdir(r.state) if n.startswith("renew-") and n.endswith(".json")]
+        return names and os.path.getsize(os.path.join(r.state, names[0])) > 0
+
+    def start_daemon():
+        args = [bin_path, "daemon", "--socket", r.sock, "--no-bg-refresh"]
+        r.proc = subprocess.Popen(args, env=r.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_for_daemon(bin_path, r.sock, r.env)
+
+    r = FakeRouter(bin_path, tmp_dir, f"late_{provider}_{reply}_{mode}", mode == "daemon")
+    held = []
+    try:
+        put("access-0", "ref-a", 1000)
+        r.token["plan"] = {"ref-a": 400} if reply == "refused" else {}
+        r.token["kept"] = {"ref-a"} if reply == "same" else set()
+        r.token["gate"].clear()
+        waiter = r.start_ask(provider)
+        assert r.token["arrived"].wait(5)
+        beside = mode == "killed beside the daemon"
+        if beside:
+            start_daemon()
+        if mode.startswith("killed"):
+            for name in ("logins.lock", "auth.json.lock"):
+                held.append(open(os.path.join(r.state, name), "a"))
+                fcntl.flock(held[-1], fcntl.LOCK_EX)
+            r.token["gate"].set()
+            deadline = time.time() + 10
+            while not reply_on_disk():
+                assert time.time() < deadline
+                time.sleep(0.02)
+            time.sleep(0.2)
+            assert waiter.poll() is None and stored()[0] == "access-0"
+            waiter.kill()
+            waiter.communicate()
+            put("access-2", "ref-a", 1000 if beside else FAR)
+            for f in held:
+                f.close()
+            if mode == "killed, then the daemon":
+                start_daemon()
+            got = r.ask(provider)
+        else:
+            put("access-2", "ref-a", FAR)
+            r.token["gate"].set()
+            got = r.finish_ask(waiter)
+        refresh = "next-ref-a" if reply == "new" else "ref-a"
+        if beside:
+            seen = (got.get("access"), stored()[0], r.token["hits"])
+            assert seen == (f"new-{refresh}", f"new-{refresh}", ["ref-a", refresh]), seen
+        else:
+            seen = (got.get("access"), *stored(), r.token["hits"], r.ask(provider).get("access"))
+            assert seen == ("access-2", "access-2", refresh, FAR, ["ref-a"], "access-2"), seen
+        assert not [n for n in os.listdir(r.state) if n.startswith("renew-")], os.listdir(r.state)
+    finally:
+        r.token["gate"].set()
+        for f in held:
+            f.close()
+        r.close()
+
+
+def test_late_reply_keeps_the_newer_sign_in(bin_path, tmp_dir):
+    failed = []
+    for provider in ("anthropic", "openai-codex", "google-antigravity"):
+        for reply in ("same", "new", "refused"):
+            modes = ("direct", "daemon", "killed", "killed, then the daemon", "killed beside the daemon")
+            for mode in modes[:4] if reply == "refused" else modes:
+                try:
+                    late_reply_case(bin_path, tmp_dir, provider, reply, mode)
+                except AssertionError as e:
+                    failed.append(f"{provider}, {reply} refresh token, {mode}: {e}")
+    assert not failed, f"{len(failed)} of 42 cases\n" + "\n".join(failed)
+    print("PASS a late token reply never replaces a newer sign-in, in flight or after a kill; only its new refresh token is taken")
+
+
+def test_sign_in_link_keeps_a_renewed_sign_in(bin_path, tmp_dir):
+    r = FakeRouter(bin_path, tmp_dir, "link_keeps", False, logins=[("a", 1000)])
+    path = os.path.join(r.state, "logins")
+    try:
+        with socket.create_server(("127.0.0.1", 0)) as busy, open(path + ".lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            p = subprocess.Popen([bin_path, "--direct", "login", "anthropic", "a"], stdout=subprocess.PIPE, text=True,
+                                 env={**r.env, "CREST_AUTH_PORT": str(busy.getsockname()[1])})
+            time.sleep(0.5)
+            assert p.poll() is None
+            with open(path, "w") as f:
+                f.write(f"a\taccess-2\tref-2\t{FAR}\t0\t\n")
+            fcntl.flock(held, fcntl.LOCK_UN)
+            out, _ = p.communicate(timeout=10)
+        assert p.returncode == 0 and "https://" in out, out
+        with open(path) as f:
+            row = f.read().rstrip("\n").split("\t")
+        assert row[:5] == ["a", "access-2", "ref-2", str(FAR), "0"] and row[5], row
+    finally:
+        r.close()
+    print("PASS a sign-in link keeps the tokens that were renewed meanwhile")
+
+
+def test_sign_in_without_a_token_keeps_the_stored_one(bin_path, tmp_dir):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            data = json.dumps({"device_code": "d", "user_code": "U", "verification_uri": "https://fake.invalid", "interval": 1, "expires_in": 60}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    kept = {"xai": {"provider": "xai", "type": "oauth", "access": "access-0", "refresh": "ref-0", "expires": FAR}}
+    r = FakeRouter(bin_path, tmp_dir, "no_token", False, creds=kept)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_port}"
+    try:
+        p = run_cmd(bin_path, ["--direct", "login", "xai"], env={**r.env, "XAI_OAUTH_DEVICE_URL": url, "XAI_OAUTH_TOKEN_URL": url}, check=False)
+        with open(os.path.join(r.state, "auth.json")) as f:
+            left = json.load(f)
+        assert p.returncode == 1 and "token poll failed" in p.stderr and left == kept, (p, left)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        r.close()
+    print("PASS a sign-in reply without an access token leaves the stored sign-in")
+
+
 def main():
     args = [a for a in sys.argv[1:] if a != "--lean"]
     lean = "--lean" in sys.argv
@@ -3930,6 +4075,9 @@ def main():
             test_enable_google_keeps_refused_stopped(bin_path, tmp)
             test_only_unknown_name_is_an_error(bin_path, tmp)
             test_google_moves_only_at_a_usage_limit(bin_path, tmp)
+            test_late_reply_keeps_the_newer_sign_in(bin_path, tmp)
+            test_sign_in_link_keeps_a_renewed_sign_in(bin_path, tmp)
+            test_sign_in_without_a_token_keeps_the_stored_one(bin_path, tmp)
     print("ALL E2E PASSED")
 
 

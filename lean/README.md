@@ -6,7 +6,7 @@ The decision in `src/policy.c`, plus the parts of `src/daemon.c` and `src/store.
 - `AuthRouter/Machine.lean`: holds, sign-ins, order, token renewal.
 - `AuthRouter/Proofs.lean`: what is proved about both.
 - `Daemon/Store.lean`: the same state files and locks as the C code, so the C binary can take over again. One file is new, `refused`: the logins set aside, each with a hash of the refused refresh token, so any new sign-in ends it.
-- `Daemon/Renew.lean`: token renewal. `curl` writes the reply straight to a `renew-*.json` file and keeps the renewal lock while it runs, so a reply survives the death of this program.
+- `Daemon/Renew.lean`: token renewal. `curl` writes the reply straight to a `renew-*.json` file and keeps the renewal lock while it runs, so a reply survives the death of this program. The sign-in it started from is kept beside it in `renew-*.json.from`. `afterReply` stores the reply only over exactly that sign-in. If another is stored by then, its access token and end stay; only when it still has the old refresh token does it take the one from the reply, since the provider may have ended the old one.
 - `Daemon/Core.lean`: each request reads the files, takes one `step` and writes back what changed.
 - `Daemon/Handle.lean`: the wire requests and replies.
 - `Daemon/Serve.lean`: the daemon. It polls `curl` through a pidfd and retries a held renewal lock on a timer, so no request waits behind another. The listener is `Files/Listen.lean` from `bot-tools`.
@@ -34,6 +34,7 @@ It differs on purpose:
 - A usage limit reported for a login that holds a disabled hold is kept beside it, and the longer one wins. The C code drops it.
 - No Google token is renewed while Google is stopped. The C daemon renews in the background.
 - Stopping the daemon leaves a running `curl` alone. It keeps the renewal lock until it ends, and whoever renews that login next uses its reply. Replies left on disk are otherwise recorded when the daemon starts.
+- A late token reply, or a late refusal, does not undo a newer sign-in. The C code stores every reply over whatever is there.
 - `status` does not read the quota readings the C daemon caches.
 
 ```sh

@@ -101,9 +101,10 @@ def parsedCode (heard verifier : String) : IO (String × String) := do
       else pure (code, (queryGet s "state").getD verifier)
     else pure (s, verifier)
 
-def storeLogin (dir : String) (login : Login) : IO Unit :=
+def storeLogin (dir name : String) (next : Option Login → Login) : IO Unit :=
   locked dir "logins.lock" do
-    saveLogins dir ((← loadLogins dir).filter (·.name != login.name) ++ [login])
+    let logins ← loadLogins dir
+    saveLogins dir (logins.filter (·.name != name) ++ [next (logins.find? (·.name == name))])
 
 def forgetLogin (dir id : String) : IO Unit := do
   let m ← recover dir
@@ -129,7 +130,7 @@ def exchangeCode (name verifier code redirect : String) : IO Unit := do
   let some seconds := wholeAt j "expires_in" | Disk.fail "the token reply has no whole-number expires_in"
   let dir ← stateDir
   let login : Login := { name, access, refresh, expires := (← nowMs) + seconds * 1000, verifier := "" }
-  storeLogin dir login
+  storeLogin dir name fun _ => login
   forgetLogin dir s!"anthropic:{name}"
   orderLast dir name
   let m ← reload dir {}
@@ -227,14 +228,13 @@ def anthropicLogin (name : String) : IO Unit := do
   validName name
   let dir ← stateDir
   makeFolders dir
-  let existing := (← loadLogins dir).find? (·.name == name)
-  if existing.isNone && (← loadAuth dir).any (·.1 == name) then Disk.fail s!"a provider credential already uses {name}"
+  if !(← loadLogins dir).any (·.name == name) && (← loadAuth dir).any (·.1 == name) then Disk.fail s!"a provider credential already uses {name}"
   let verifier ← randomWord 32
   let challenge := challengeOf verifier
   match ← listenTcp "127.0.0.1" (← port "CREST_AUTH_PORT" 53692) with
   | .error why =>
-    let kept := existing.getD { name, access := "", refresh := "", expires := 0, verifier }
-    storeLogin dir { kept with verifier }
+    storeLogin dir name fun old =>
+      { old.getD { name, access := "", refresh := "", expires := 0, verifier } with verifier }
     say s!"The browser cannot call back here ({why}), so sign in by copying the code instead."
     say (authorizeLink "https://platform.claude.com/oauth/code/callback" challenge verifier)
     say s!"Open the link, sign in, then run: crest-auth login {name} CODE"
@@ -387,7 +387,7 @@ def flowPoll (name : String) : IO Polled := do
   if error == "slow_down" then
     keepFlow name (.obj (put (fieldsOf (some flow)) "interval" (num (interval + 5))))
     return .wait ((interval + 5) * 1000).toNat
-  if error != "" || reply.status != 200 then
+  if error != "" || reply.status != 200 || j.getStr "access_token" == "" then
     dropFlow name
     Disk.fail (if error != "" then error else "token poll failed")
   let expires := (← nowMs) + (wholeAt j "expires_in").getD 3600 * 1000
