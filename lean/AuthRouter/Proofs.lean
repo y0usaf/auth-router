@@ -220,7 +220,8 @@ theorem one_provider_only_never_gives_another_login {w now req c f p n} {provide
   have := one _ serves.asked
   have := serves.provider
   have := fun x a b c => serves_only serves mem.2 ⟨x, a, b, c⟩
-  cases routes : req.routes <;> simp_all [names] <;> grind
+  cases routes : req.routes <;> simp_all [names]
+  grind
 
 theorem settle_world (look now fresh s a) : (settle look now fresh s a).1.toWorld = s.toWorld := by
   grind [settle]
@@ -635,7 +636,6 @@ theorem renewEarly_sound {s : State} {now id} (sound : Sound s) : Sound (renewEa
   unfold renewEarly
   repeat' split
   all_goals simp_all [Sound]
-  all_goals grind
 
 theorem step_sound {s now e} (sound : Sound s) : Sound (step s now e).1 := by
   have kept := fun id => closed_sound (id := id) sound
