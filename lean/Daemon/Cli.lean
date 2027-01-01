@@ -40,13 +40,13 @@ def picking (excludes : Bool) : List String → Picks → Picks
   | flag :: value :: rest, p =>
     if flag == "--now-ms" then
       picking excludes rest { p with fields := match value.toNat? with
-        | some n => p.fields ++ [("now_ms", num n)]
+        | some n => put p.fields "now_ms" (num n)
         | none => p.fields }
     else match pickFlags.find? (·.1 == flag) with
       | some (_, key) =>
         if key == "exclude_provider" && !excludes then picking excludes (value :: rest) (p.word flag)
         else if key == "only" && value == "" then picking excludes rest { p with bad := p.bad <|> some flag }
-        else picking excludes rest { p with fields := if value == "" then p.fields else p.fields ++ [(key, enc value)] }
+        else picking excludes rest { p with fields := p.fields.filter (·.1 != key) ++ if value == "" then [] else [(key, enc value)] }
       | none => picking excludes (value :: rest) (p.word flag)
   | word :: rest, p => picking excludes rest (p.word word)
 

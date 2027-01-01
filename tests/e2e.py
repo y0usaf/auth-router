@@ -3868,6 +3868,8 @@ def test_google_moves_only_at_a_usage_limit(bin_path, tmp_dir):
                 assert asked == [("ag1", "ag2", "")[len(spent)]] * 2, (daemon, spent, asked)
                 p = r.cli(*chain, "--json", check=False)
                 got = json.loads(p.stdout)
+                twice = chain[:3] + ("--exclude-provider", "google-gemini-cli") + chain[3:]
+                assert r.cli(*twice, "--json", check=False).stdout == p.stdout, (daemon, spent, "the last --exclude-provider counts")
                 if len(spent) == 2:
                     assert got["login_id"] == "gc1", (daemon, got)
                     continue
