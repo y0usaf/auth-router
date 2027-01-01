@@ -346,6 +346,39 @@ theorem forgetAll_keeps (now : Int) (l : List Cred) : ∀ (s : State),
     have := ih (forgetId s now x.id)
     exact ⟨fun id h => this.1 id (dropHolds_keeps_switched_off h), this.2⟩
 
+theorem answer_keeps_the_exclusion {w now req c f p n} (h : answer w now req = .give c f p n) (some_ : req.exclude ≠ "") :
+    c.route.provider ≠ req.exclude ∧ c.cred.provider ≠ req.exclude := by
+  obtain ⟨_, serves, _⟩ := answer_serves h
+  have := serves.notExcluded
+  have := serves.provider
+  simp_all [excluded]
+
+theorem settle_waits {look now fresh s a b} (mem : b ∈ (settle look now fresh s a).1.pending) :
+    b ∈ s.pending ∨ b.tag = a.tag ∧ b.req = a.req := by
+  grind [settle]
+
+theorem settleAll_waits {now fresh b} : ∀ (asks : List Ask) (s : State), b ∈ (settleAll now fresh s asks).1.pending →
+    b ∈ s.pending ∨ ∃ a ∈ asks, b.tag = a.tag ∧ b.req = a.req := by
+  intro asks
+  induction asks <;> grind [settleAll, → settle_waits]
+
+theorem excluded_provider_is_never_chosen {s now e tag provider} (some_ : provider ≠ "")
+    (waiting : ∀ a ∈ s.pending, a.tag = tag → a.req.exclude = provider)
+    (asked : ∀ who req at_, e = .call who (.ask tag req at_) → req.exclude = provider) :
+    (∀ c f p n, Output.reply tag (.give c f p n) ∈ (step s now e).2 →
+      c.route.provider ≠ provider ∧ c.cred.provider ≠ provider) ∧
+    ∀ a ∈ (step s now e).1.pending, a.tag = tag → a.req.exclude = provider := by
+  have kept := @answer_keeps_the_exclusion
+  cases e with
+  | call who cmd =>
+    have := fun l => (forgetAll_keeps now l s).2
+    cases cmd with
+    | ask t req at_ => have := asked who req at_; grind [step, run1, → settle_reply, → settle_waits]
+    | _ => grind [step, run1, forgetId, holding]
+  | renewed id gen result =>
+    cases result <;> grind [step, finish, closed, waitingOn, → settleAll_reply, → settleAll_waits]
+  | early id => grind [step, renewEarly_keeps, renewEarly_never_replies]
+
 theorem renewal_changes_no_hold (s : State) (now : Int) (id : String) (gen : Nat) (result : Renewal) :
     (step s now (.renewed id gen result)).1.holds = s.holds ∧
     (step s now (.renewed id gen result)).1.missing = s.missing := by
