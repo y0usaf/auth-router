@@ -3,17 +3,17 @@
     "bot-tools": {
       "flake": false,
       "locked": {
-        "lastModified": 1798733244,
-        "narHash": "sha256-BsGMc/LZSlcLnrczLCVNvtlJyLSQf4XkFdVkCXZzLqQ=",
-        "ref": "feat/files-listen",
-        "rev": "f53d3ba8ab41db4ee1b4c8bdcc6a44ecf42a0ddf",
-        "revCount": 270,
+        "lastModified": 1798780226,
+        "narHash": "sha256-2/1UjFF1ChbDpL+79X6oPS2/3KxHC5DK7Tpjo6LcBEI=",
+        "ref": "feat/unused-defs",
+        "rev": "5c0372332aaf7b6afaa44a2d9e91242dfdf1e546",
+        "revCount": 290,
         "type": "git",
         "url": "ssh://forgejo/y0usaf/bot-tools.git"
       },
       "original": {
-        "ref": "feat/files-listen",
-        "rev": "f53d3ba8ab41db4ee1b4c8bdcc6a44ecf42a0ddf",
+        "ref": "feat/unused-defs",
+        "rev": "5c0372332aaf7b6afaa44a2d9e91242dfdf1e546",
         "type": "git",
         "url": "ssh://forgejo/y0usaf/bot-tools.git"
       }

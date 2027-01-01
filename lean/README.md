@@ -17,7 +17,9 @@ The decision in `src/policy.c`, plus the parts of `src/daemon.c` and `src/store.
 - `Daemon/Quota.lean`: the usage probes of `src/quota.c`. Each account is read by its own process of this program, so a slow provider does not stall the others; the daemon collects in a further process and keeps answering.
 - `Daemon/Atop.lean`: the table and full screen of `src/atop.c`, run by `quota` or by invoking the binary through a link named `atop`.
 
-Not Lean: `curl` (HTTPS), found on `PATH`. Building needs `martel` and `bot-tools` checked out beside this repo, as Noishe does; `martel` compiles `.lake/build/bin/auth-router-lean` to a static x86-64 binary. The flake builds it as `packages.x86_64-linux.auth-router-lean` from the pinned `martel` and `bot-tools` inputs, proofs included, and the checks `e2e-lean` and `oracle-lean` run it. The `bot-tools` input is a local repository until its `feat/files-listen` branch is pushed.
+Not Lean: `curl` (HTTPS), found on `PATH`. Building needs `martel` and `bot-tools` checked out beside this repo, as Noishe does; `martel` compiles `.lake/build/bin/auth-router-lean` to a static x86-64 binary. The flake builds it as `packages.x86_64-linux.auth-router-lean` from the pinned `martel` and `bot-tools` inputs, proofs included, and the checks `e2e-lean` and `oracle-lean` run it. The `bot-tools` input is its `feat/unused-defs` branch.
+
+`lake build` also runs `repo-check` of `bot-tools`, and no program is made unless it passes: a definition that no program uses is refused, and `repo-check.allow` names every module that may do IO and every function that Lean does not show to end.
 
 Routing answers as the C code with its routing fixes (`fix/c-routing-faults`):
 

@@ -8,7 +8,7 @@
       flake = false;
     };
     bot-tools = {
-      url = "git+ssh://forgejo/y0usaf/bot-tools.git?ref=feat/files-listen&rev=f53d3ba8ab41db4ee1b4c8bdcc6a44ecf42a0ddf";
+      url = "git+ssh://forgejo/y0usaf/bot-tools.git?ref=feat/unused-defs&rev=5c0372332aaf7b6afaa44a2d9e91242dfdf1e546";
       flake = false;
     };
   };

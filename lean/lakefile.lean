@@ -50,6 +50,27 @@ lean_exe parity where
 lean_lib Router
 
 @[default_target]
+target gate pkg : Unit := do
+  let roots : Array Lean.Name := #[`AuthRouter, `Router, `Parity]
+  let some exe ← findLeanExe? `«repo-check» | error "there is no repo-check"
+  let exeJob ← exe.exe.fetch
+  let mut modJobs := #[]
+  for root in roots do
+    let some mod := pkg.findTargetModule? root | error s!"there is no {root}"
+    modJobs := modJobs.push (← mod.olean.fetch)
+  let env := (← getWorkspace).augmentedEnvVars
+  let rootsArg := ",".intercalate (roots.toList.map toString)
+  (exeJob.zipWith (fun exe _ => exe) (Job.mixArray modJobs)).mapM fun exePath => do
+    proc {
+      cmd := exePath.toString
+      args := #["--in-build", "--repo", ".", "--roots", rootsArg, "--allow", "repo-check.allow",
+        "--no-comments", "--no-orphans", "--no-symlinks", "--strict-allow", "--no-unused"]
+      cwd := pkg.dir
+      env := env
+    }
+    setTrace BuildTrace.nil
+
+@[default_target]
 target «auth-router-lean» pkg : System.FilePath := do
   let some module ← findModule? `Router | error "there is no Router"
   let tools ← [`martel, `«martel-ir-export»].mapM fun tool => do
@@ -57,9 +78,10 @@ target «auth-router-lean» pkg : System.FilePath := do
     exe.exe.fetch
   let env := (← getWorkspace).augmentedEnvVars
   let out := pkg.binDir / "auth-router-lean"
+  let gateJob ← gate.fetch
   let olean ← module.olean.fetch
   let parts ← (← (← module.transImports.fetch).await).mapM (·.olean.fetch)
-  (Job.collectList (olean :: tools)).bindM fun files => (Job.collectArray parts).mapM fun _ => do
+  (gateJob.zipWith (fun _ files => files) (Job.collectList (olean :: tools))).bindM fun files => (Job.collectArray parts).mapM fun _ => do
     buildFileUnlessUpToDate' out do
       createParentDirs out
       let lir := out.toString ++ ".lir"

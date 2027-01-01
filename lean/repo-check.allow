@@ -1,0 +1,45 @@
+extern Posix.close
+extern Posix.memfd
+extern Posix.mmap
+extern Posix.munmap
+extern Posix.read
+extern Posix.syscall6
+extern Posix.write
+
+partial Daemon.atopLoop
+partial Daemon.awaitProbes
+partial Daemon.callbackWait
+partial Daemon.flowFinish
+partial Daemon.handleKeys
+partial Daemon.heard
+partial Daemon.typedMore
+partial Files.Disk.put
+partial Files.Disk.readAll
+partial Tsp.instBEqJson.beq
+partial loop
+
+loop Daemon.Server.loop
+loop Files.Disk.publish
+loop Files.Disk.read
+loop Files.Wait.until_
+
+io Daemon.Atop
+io Daemon.Cli
+io Daemon.Client
+io Daemon.Core
+io Daemon.Handle
+io Daemon.Http
+io Daemon.Login
+io Daemon.Quota
+io Daemon.Renew
+io Daemon.Serve
+io Daemon.Store
+io Files.Disk
+io Files.Listen
+io Files.Shell
+io Files.Wait
+io Files.Wire
+io Files.Zone
+io Parity
+io Router
+io Tsp.Sys

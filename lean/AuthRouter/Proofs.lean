@@ -301,10 +301,6 @@ theorem record_cases (holds : List Hold) (now : Int) (new : Hold) :
   have := foldl_ends_ge ((holds.filter (alive now)).filter (sameSlot · new)) new.ends
   grind [record, stretched]
 
-theorem sameSlot_added {x added new : Hold} (id : added.id = new.id) (model : added.model = new.model)
-    (kind : added.kind = new.kind) : sameSlot x added = sameSlot x new := by
-  grind [sameSlot]
-
 theorem record_keeps_switched_off {holds now new id} (off : ∃ h ∈ holds, h.lasting = true ∧ h.id = id) :
     ∃ h ∈ record holds now new, h.lasting = true ∧ h.id = id := by
   have := record_cases holds now new
