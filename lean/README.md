@@ -2,9 +2,11 @@
 
 The decision in `src/policy.c`, plus the parts of `src/daemon.c` and `src/store.c` that change what it sees, as one pure state machine: `step state now event` gives the next state and the replies. Around it, `Daemon/` keeps the C daemon's files, renews tokens, signs in, reads quotas, draws `atop` and serves the C daemon's sockets and commands. Nothing installs it.
 
-- `AuthRouter/Decide.lean`: which login may serve a request.
-- `AuthRouter/Machine.lean`: holds, sign-ins, order, token renewal.
-- `AuthRouter/Proofs.lean`: what is proved about both.
+These three are in the repo jinki:
+
+- `blocks/Signin/Decide.lean`: which login may serve a request.
+- `blocks/Signin/Machine.lean`: holds, sign-ins, order, token renewal.
+- `blocks/Signin/Proofs.lean`: what is proved about both.
 - `Daemon/Store.lean`: the same state files and locks as the C code, so the C binary can take over again. One file is new, `refused`: the logins set aside, each with a hash of the refused refresh token, so any new sign-in ends it.
 - `Daemon/Renew.lean`: token renewal. `curl` writes the reply straight to a `renew-*.json` file and keeps the renewal lock while it runs, so a reply survives the death of this program. The sign-in it started from is kept beside it in `renew-*.json.from`. `afterReply` stores the reply only over exactly that sign-in. If another is stored by then, its access token and end stay; only when it still has the old refresh token does it take the one from the reply, since the provider may have ended the old one.
 - `Daemon/Core.lean`: each request reads the files, takes one `step` and writes back what changed.

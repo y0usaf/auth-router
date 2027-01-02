@@ -38,9 +38,6 @@ package authrouter where
     ⟨`linter.extra.dupNamespace, true⟩
   ]
 
-@[default_target]
-lean_lib AuthRouter
-
 lean_lib Daemon
 
 @[default_target]
@@ -51,7 +48,7 @@ lean_lib Router
 
 @[default_target]
 target gate pkg : Unit := do
-  let roots : Array Lean.Name := #[`AuthRouter, `Router, `Parity]
+  let roots : Array Lean.Name := #[`Router, `Parity]
   let some check ← findLeanExe? `check | error "there is no check"
   let checkJob ← check.exe.fetch
   let mut modJobs := #[]

@@ -1,4 +1,4 @@
-import AuthRouter.Machine
+import blocks.Signin.Machine
 
 open AuthRouter
 

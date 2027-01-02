@@ -43,3 +43,15 @@ io Files.Zone
 io Parity
 io Router
 io linux.Sys
+
+old Daemon.Atop
+old Daemon.Cli
+old Daemon.Client
+old Daemon.Core
+old Daemon.Handle
+old Daemon.Http
+old Daemon.Login
+old Daemon.Quota
+old Daemon.Renew
+old Daemon.Serve
+old Daemon.Store
