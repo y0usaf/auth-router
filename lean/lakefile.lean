@@ -1,7 +1,7 @@
 import Lake
 open Lake DSL
 
-require tsp from ".." / ".." / "martel" / "packages" / "tsp"
+require jinki from ".." / ".." / "jinki"
 require «bot-tools» from ".." / ".." / "bot-tools"
 require martel from ".." / ".." / "martel" / "packages" / "martel"
 
