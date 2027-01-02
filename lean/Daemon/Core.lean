@@ -1,3 +1,4 @@
+import blocks.Signin
 import Daemon.Renew
 
 namespace Daemon
@@ -137,3 +138,46 @@ def recover (dir : String) : IO Mem := do
   return m
 
 end Daemon
+
+open AuthRouter
+
+private theorem bind_ok {α β : Type} {x : IO α} {f : α → IO β} {w v : Void IO.RealWorld} {b : β} (ran : (x >>= f) w = .ok b v) :
+    ∃ a u, x w = .ok a u ∧ f a u = .ok b v := by
+  change EST.bind x f w = _ at ran
+  unfold EST.bind at ran
+  split at ran
+  · exact ⟨_, _, ‹_›, ran⟩
+  · cases ran
+
+private theorem finally_ok {α : Type} {x : IO α} {last : IO Unit} {w v : Void IO.RealWorld} {a : α} (ran : (try x finally last) w = .ok a v) :
+    ∃ u, x w = .ok a u := by
+  obtain ⟨⟨b, c⟩, u, ran, is⟩ := bind_ok ran
+  cases is
+  simp only [tryFinally', instMonadFinallyEIO._aux_1] at ran
+  split at ran
+  · split at ran <;> cases ran; exact ⟨_, ‹_›⟩
+  · split at ran <;> cases ran
+
+theorem Daemon.what_it_hands_out_is_a_step {dir : String} {m after : Mem} {e : Event} {by_ : String} {waiting : List (String × Nat)}
+    {out : List Output} {w v : Void IO.RealWorld} (ran : event dir m e by_ waiting w = .ok (after, out) v) :
+    ∃ before, ∃ now : Nat, (after.state, out) = step before now e ∧ ∃ u u', Files.now u = .ok now u' := by
+  obtain ⟨_, _, _, ran⟩ := bind_ok ran
+  obtain ⟨_, ran⟩ := finally_ok ran
+  obtain ⟨loaded, _, _, ran⟩ := bind_ok ran
+  obtain ⟨now, _, clock, ran⟩ := bind_ok ran
+  obtain ⟨_, _, _, ran⟩ := bind_ok ran
+  cases ran
+  exact ⟨_, now, rfl, _, _, clock⟩
+
+theorem Daemon.what_it_hands_out_is_free {dir : String} {m after : Mem} {e : Event} {by_ : String} {waiting : List (String × Nat)}
+    {out : List Output} {w v : Void IO.RealWorld} {tag c f p n}
+    (ran : event dir m e by_ waiting w = .ok (after, out) v) (given : .reply tag (.give c f p n) ∈ out) :
+    c.cred.id ∉ after.state.refused ∧
+    (∀ h ∈ after.state.holds, h.lasting = true → countsForGoogle after.state.toWorld h.id = true → googleLogin c.cred = false) ∧
+    ∃ u u' : Void IO.RealWorld, ∃ now, Files.now u = .ok now u' ∧ ∀ h ∈ after.state.holds, h.id = c.cred.id →
+      (h.model = "" ∨ h.model = c.route.model) → h.ends ≤ lookTime e now := by
+  obtain ⟨before, now, is, u, u', clock⟩ := what_it_hands_out_is_a_step ran
+  obtain ⟨state, rfl⟩ : after.state = (step before now e).1 ∧ out = (step before now e).2 := ⟨congrArg Prod.fst is, congrArg Prod.snd is⟩
+  rw [state]
+  exact ⟨refused_login_never_handed_out given, fun h mem lasting counts => no_google_login_while_switched_off ⟨h, mem, lasting, rfl⟩ counts given,
+    u, u', now, clock, held_login_never_handed_out given⟩
