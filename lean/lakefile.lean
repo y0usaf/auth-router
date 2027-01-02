@@ -52,17 +52,17 @@ lean_lib Router
 @[default_target]
 target gate pkg : Unit := do
   let roots : Array Lean.Name := #[`AuthRouter, `Router, `Parity]
-  let some exe ← findLeanExe? `«repo-check» | error "there is no repo-check"
-  let exeJob ← exe.exe.fetch
+  let some tools ← findPackageByName? `«bot-tools» | error "there is no bot-tools"
+  let checkJob ← tools.fetchTargetJob `jinkiCheck
   let mut modJobs := #[]
   for root in roots do
     let some mod := pkg.findTargetModule? root | error s!"there is no {root}"
     modJobs := modJobs.push (← mod.olean.fetch)
   let env := (← getWorkspace).augmentedEnvVars
   let rootsArg := ",".intercalate (roots.toList.map toString)
-  (exeJob.zipWith (fun exe _ => exe) (Job.mixArray modJobs)).mapM fun exePath => do
+  (checkJob.mix (Job.mixArray modJobs)).mapM fun _ => do
     proc {
-      cmd := exePath.toString
+      cmd := (tools.dir / ".." / "jinki" / ".lake" / "build" / "bin" / "check").toString
       args := #["--in-build", "--repo", ".", "--roots", rootsArg, "--allow", "repo-check.allow",
         "--no-comments", "--no-orphans", "--no-symlinks", "--strict-allow", "--no-unused"]
       cwd := pkg.dir
